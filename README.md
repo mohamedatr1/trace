@@ -1,0 +1,113 @@
+# TRACE
+
+**TRACE is a self-hosted, AI-native OSINT platform** for evidence-backed investigations. It collects public-source intelligence through first-party engines, stores every finding as hashed evidence, links findings into an evidence-backed entity/relationship graph, lets analysts query a grounded copilot over workspace evidence, monitors targets for changes, and produces versioned reports (JSON, CSV, HTML, PDF).
+
+TRACE runs as **native processes** — Python 3.12 API (FastAPI + uvicorn), Next.js 15 web workstation (Node 22), native PostgreSQL or local SQLite, and an optional local Tor sidecar.
+
+**Status honesty:** this repository documents the final verified product state. The module-by-module registry with exact commands, dates, and pass/fail counts is [`STATUS.md`](STATUS.md); where a capability is only partially verified or has a known limit, that is stated explicitly there and in the relevant doc. TRACE has not had a clean-host production install drill, a sustained-load soak, or an external penetration test; see [Known limits](#known-limits).
+
+## Capabilities
+
+- **Collection engine — 30 registered sources** (`apps/api/app/collectors.py`):
+  - Core: `dns` (dnspython, optional DoH), `rdap`, `crtsh`, `tls`, `web_fetch` (SSRF-validated, robots.txt enforced), `cisa_kev` (+NVD with key), `ip_geo`, `darkweb_tor` (Tor-only `.onion`).
+  - Universal research: `web_search` (Brave/DDG/Bing fallback), `wikidata`, `wikipedia`, `sec_edgar`, `github_org`, `commoncrawl`, `domain_discovery`, `mail_security` (SPF/DMARC/DKIM), `tech_fingerprint` (incl. favicon hashes), `asn_info`, `wayback`.
+  - Identity & infrastructure: `username_check` (87 sites, confidence-graded, soft-404 self-check + linked-handle recursion), `subdomain_enum` (wordlist DNS + bounded AXFR attempt, wildcard-aware), `host_probe` (bounded TCP, public IPs, tunnelled when a proxy is set), `internetdb` (Shodan InternetDB weekly snapshot), `phone_info` (offline libphonenumber), `crypto_lookup` (BTC/ETH), `media_metadata` (EXIF/PNG + optional ExifTool), `passive_dns` (multi-feed corroborated), `hibp_breach` and `virustotal` (BYO-key optional adapters).
+  - Per-source partial failure isolation; extractors pull emails, phones, crypto addresses and tracking IDs out of prose evidence; relationships are evidence-backed observations, never ownership proof.
+- **Evidence & provenance:** SHA-256-hashed evidence with source id, excerpt, metadata, timestamps; persistence of raw page bodies is limited to short hashed excerpts. Document upload (`POST /api/v1/evidence/upload`, 10 MB cap, extension + signature validation, PDF text via pypdf, png/jpeg magic checks, GPS → location entity).
+- **Search:** local BM25 ranking over a persisted `search_terms` inverted index (maintained on collect/upload/crawl, rebuildable from the dashboard) plus entity matching and a coverage note.
+- **Graph:** workspace-scoped entities and evidence-backed relationships, relevance-ranked truncation with leaf aggregation (`limit` 1–1000, default 300). The custom SVG / d3-force frontend offers Standard, Hierarchical, Grouping and Geospatial world-map layouts (arcs, request pulses, minimap, derived-location dashed rings, unlocated list), community detection, GraphML export, focus filters, path finding, timeline and CSV/HTML/JSON export.
+- **Grounded AI:** server-side LLM gateway (`POST /api/v1/copilot/ask`) with provider presets (`openai`, `anthropic`, `openrouter`, `ollama`, `opencode-go`, custom), optional fallback provider, untrusted-content delimiters, citation validation, and a transparent extractive fallback when no provider is configured. Copilot auto-research runs a targeted collection when evidence is insufficient. Deterministic agents (planner, extractor, verifier, graph analyst, report writer) persist `agent_runs`; autonomous multi-step agents remain planned.
+- **Monitoring & background work:** watches, observations, deduplicated alerts; a durable DB-backed `jobs` queue with atomic claims, async collect (`POST /api/v1/collect/async`), SSE progress (`GET /api/v1/jobs/{id}/stream`), and an in-process scheduler (auto-starts with the API, `WORKER_INTERVAL_MINUTES=60` default) that runs queued jobs plus scheduled monitoring, retention and backups.
+- **Reports:** persisted reports with version history and JSON/PDF export; investigation export in JSON, CSV, HTML and PDF (reportlab); report authoring in the web UI.
+- **Accounts & access:** PBKDF2-HMAC-SHA256 passwords, HttpOnly cookie sessions (bearer accepted for API clients), session expiry/list/revoke, login throttling, password reset and email verification, TOTP MFA with single-use recovery codes, OIDC SSO, SCIM-lite user provisioning, workspace RBAC (`viewer < analyst < admin < owner`).
+- **Control Center (owner/admin):** runtime settings with encrypted secret storage (`enc:v1:`), worker start/stop/run-now, Tor status/start/stop, Alembic migrate status/run, preflight checks, generated deployment configs (systemd/NSSM/Caddy/nginx), install drill, backup run, usage summary, search-index rebuild, eval harness runs, benchmark runs, agent runs.
+- **Governance:** audit hash chain with verification, evidence deletion, retention purge, full workspace JSON export, SQLite backup drill, scheduled backups.
+- **Frontend workstation** (`apps/web`): 13 views (Overview, Search, Investigations, Graph, Entities, Threat Intel incl. Dark Web monitor, Monitoring, Evidence, AI Analyst, Control Center, Reports, Sources, Audit), Simple/Expert modes, multi-step auth (MFA, SSO), egress/IP-concealment panel, upload UI.
+
+## Quickstart (local development)
+
+Prerequisites: **Python 3.12** and **Node.js 22** on Windows, macOS or Linux. PowerShell 5.1+ is needed for the convenience launcher `scripts/run-dev.ps1`; the individual commands work in any shell.
+
+```powershell
+# From the repository root (Windows launcher)
+./scripts/run-dev.ps1                      # API http://127.0.0.1:8000 + web http://localhost:3000
+./scripts/run-dev.ps1 -BackendPort 8011 -WebPort 3101
+```
+
+The launcher creates `apps/api/.venv` if needed, installs backend requirements, loads `.env.local` (root and/or `apps/api/.env.local`, git-ignored), starts uvicorn, waits for `/health`, and starts the Next.js dev server.
+
+Manual equivalent:
+
+```powershell
+# Backend
+cd apps/api
+python -m venv .venv
+.venv\Scripts\activate                 # POSIX: source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+# Web (second terminal)
+cd apps/web
+npm install
+npm run dev                            # http://localhost:3000
+```
+
+No environment variables are required to start: SQLite (`sqlite:///./trace.db`), direct egress, and extractive copilot mode are the defaults. Copy `.env.example` to `.env.local` (git-ignored) to configure PostgreSQL, a proxy/Tor, DNS-over-HTTPS, an LLM provider, or optional source keys. `apps/api/.env.local` is loaded by the backend at startup without overriding real environment variables; dashboard runtime settings override env values for the keys listed in `apps/api/app/config.py`.
+
+### Fictional demo dataset
+
+`apps/api/scripts/seed_demo.py` seeds a clearly fictional demo workspace (“Operation Northwind”) with sample entities, evidence, relationships, investigations, alerts, watches, persisted reports and agent runs; `--fresh` reseeds. Demo credentials are `demo@trace.local` / `demo-password-123`. Everything seeded by that script is fictional demonstration data, never real intelligence.
+
+## Configuration and egress honesty
+
+- **IP concealment:** clearnet collectors connect **directly** (operator IP visible to targets) unless `TRACE_PROXY_URL` is set. `GET /api/v1/egress` and the dashboard egress panel report the apparent direct, proxy and Tor exit IPs honestly. Set `TRACE_USE_DOH=1` (recommended with a proxy) to resolve DNS over HTTPS through the proxy-aware client.
+- **Tor:** `.onion` collection uses `darkweb_tor` through `TRACE_TOR_SOCKS_URL` only, with no direct fallback and no marketplaces/downloads/credentials. `TOR_AUTOSTART=true` starts the bundled sidecar (`apps/api/tools/tor/tor.exe`, gitignored, fetched by `scripts/download_tor.py`) with the API, or use the dashboard Tor controls.
+- **Host probing:** `host_probe` is active (bounded 16 common ports, public IPs only), disabled with `TRACE_HOST_PROBE=0` or the dashboard toggle, and tunnelled through the concealment proxy when one is configured (fail-closed if the tunnel is unreachable).
+- **Secrets:** LLM, source, OIDC, SCIM and SMTP secrets are server-side only. The dashboard encrypts secrets at rest with Fernet (`enc:v1:`), keyed by `TRACE_SECRET_KEY` or a gitignored `apps/api/.secret_key`. Never commit `.env.local`, databases, backups, or `.secret_key`.
+- **Docs endpoint:** `/docs`, `/redoc` and `/openapi.json` are public by default for local development; set `TRACE_DISABLE_DOCS=1` in production.
+
+Full option list: [`.env.example`](.env.example) and [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+## Verification
+
+| Check | Command | Latest observed result |
+|---|---|---|
+| Backend suite | `cd apps/api && .venv\Scripts\python -m pytest tests -q` | 168 passed (Python 3.12; see [`STATUS.md`](STATUS.md) evidence log) |
+| Frontend typecheck | `cd apps/web && npm run typecheck` | exit 0 |
+| Frontend build | `cd apps/web && npm run build` | exit 0 (Next 15.5.29) |
+| Dependency audit | `pip_audit -r requirements.txt` | no known vulnerabilities |
+| CI | `.github/workflows/ci.yml` (GitHub Actions) | jobs: `changes`, `backend` (Python 3.12), `frontend` (Node 22), `security` (gitleaks + pip-audit), `docs` (YAML + internal links) |
+| Browser QA | `apps/api/scripts/probe_visual.py`, `probe_admin.py` (Playwright, QA-only dependency) | all views verified, 0 page errors |
+| Benchmarks | Dashboard Control Center → Benchmarks (`POST /api/v1/admin/benchmark/run`) | measured in-browser: health p95 2.82 ms, search p95 8.58 ms, graph p95 11.6 ms, concurrent-8 search p95 75.78 ms — see [`docs/PERFORMANCE_REPORT.md`](docs/PERFORMANCE_REPORT.md) |
+| AI evals | Dashboard → Evals (`POST /api/v1/admin/eval/run`) | 5/5 deterministic cases pass (extractive and live LLM) |
+
+CI runs automatically on push and pull request (backend Python 3.12 only; `fastapi==0.168.1` requires Python ≥ 3.11).
+
+## Known limits
+
+- No clean-host production install drill (service manager + TLS proxy + native PostgreSQL) has been executed end to end; generated configs and preflight checks are documented.
+- Postgres backup/restore procedure is documented; only the SQLite backup drill was executed (no PostgreSQL on the dev host).
+- Sustained-load/soak testing has not been run; benchmark numbers are in-process latency on the demo dataset.
+- No frontend unit test runner; frontend verification is typecheck, production build and Playwright browser probes.
+- No PostgreSQL row-level security (tenant isolation is application-enforced), no per-host rate limiter (robots.txt is enforced), no SAST/DAST/penetration test.
+- Autonomous multi-step agents (free-acting graph analyst / report writer) are planned; the current agents are deterministic.
+- See [`STATUS.md`](STATUS.md) for the full list of deviations and honest scope notes.
+
+## Repository map and documentation
+
+- [`STATUS.md`](STATUS.md) — single source of truth for what is real, with evidence log.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — system design.
+- [`SECURITY.md`](SECURITY.md) · [`docs/SECURITY.md`](docs/SECURITY.md) · [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — security baseline and STRIDE analysis.
+- [`DEPLOYMENT.md`](DEPLOYMENT.md) · [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — native deployment guide.
+- [`docs/BACKUP_AND_RECOVERY.md`](docs/BACKUP_AND_RECOVERY.md) · [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md) — backups, restore, day-2 operations.
+- [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) · [`docs/DATA_MODEL.md`](docs/DATA_MODEL.md) — endpoints, auth and schema.
+- [`docs/SOURCE_COLLECTION_POLICY.md`](docs/SOURCE_COLLECTION_POLICY.md) — all 30 sources, policy and guardrails.
+- [`docs/GRAPH_ENGINE_DESIGN.md`](docs/GRAPH_ENGINE_DESIGN.md) · [`docs/AI_SYSTEM_DESIGN.md`](docs/AI_SYSTEM_DESIGN.md) — graph and AI subsystems.
+- [`docs/TESTING_STRATEGY.md`](docs/TESTING_STRATEGY.md) · [`docs/PERFORMANCE_REPORT.md`](docs/PERFORMANCE_REPORT.md) — verification and measurements.
+- [`docs/PRIVACY_AND_DATA_GOVERNANCE.md`](docs/PRIVACY_AND_DATA_GOVERNANCE.md) — data handling, retention, export.
+- [`docs/adr/0001-modular-monolith.md`](docs/adr/0001-modular-monolith.md) · [`docs/adr/0002-graph-rendering.md`](docs/adr/0002-graph-rendering.md) — architecture decisions.
+- [`CHANGELOG.md`](CHANGELOG.md) — change history. [`apps/api/README.md`](apps/api/README.md) · [`apps/web/README.md`](apps/web/README.md) — app-level notes.
+
+## Reporting a vulnerability
+
+No dedicated security email or bug bounty exists yet. Report suspected vulnerabilities privately to the project maintainer with affected endpoint/file, reproduction steps, and impact. Do not open a public issue containing exploit details, and do not test against systems or data you do not own or have permission to assess. See [`SECURITY.md`](SECURITY.md).

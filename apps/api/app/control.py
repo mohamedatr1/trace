@@ -19,7 +19,7 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, 
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 
-from . import adminops, bench, collectors, evals
+from . import adminops, bench, collectors, evals, rls
 from .config import get_settings
 from .db import get_db
 from .models import (
@@ -76,6 +76,8 @@ def get_admin_settings(user: User = Depends(get_current_user),
 def put_admin_settings(payload: dict = Body(...), user: User = Depends(get_current_user),
                        db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     values = payload.get("values") if isinstance(payload, dict) else None
     if not isinstance(values, dict):
         raise HTTPException(status_code=422, detail="Expected {values: {...}}")
@@ -98,6 +100,8 @@ def worker_status(user: User = Depends(get_current_user), db: Session = Depends(
 def worker_start(payload: dict = Body(...), user: User = Depends(get_current_user),
                  db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     interval = int(payload.get("interval_minutes") or get_settings().worker_interval_minutes or 60)
     out = scheduler.start(interval)
     record_audit(db, None, user.id, "admin.worker.start", out)
@@ -108,6 +112,8 @@ def worker_start(payload: dict = Body(...), user: User = Depends(get_current_use
 @router.post("/admin/worker/stop")
 def worker_stop(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     out = scheduler.stop()
     record_audit(db, None, user.id, "admin.worker.stop", out)
     db.commit()
@@ -117,6 +123,8 @@ def worker_stop(user: User = Depends(get_current_user), db: Session = Depends(ge
 @router.post("/admin/worker/run-now")
 def worker_run_now(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     out = scheduler.run_all_now()
     record_audit(db, None, user.id, "admin.worker.run_now",
                  {"workspaces": out["workspaces"], "alerts_created": out["alerts_created"]})
@@ -135,6 +143,8 @@ def tor_status_ep(user: User = Depends(get_current_user), db: Session = Depends(
 @router.post("/admin/tor/start")
 def tor_start_ep(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     out = adminops.start_tor()
     record_audit(db, None, user.id, "admin.tor.start", {"pid": out.get("pid")})
     db.commit()
@@ -144,6 +154,8 @@ def tor_start_ep(user: User = Depends(get_current_user), db: Session = Depends(g
 @router.post("/admin/tor/stop")
 def tor_stop_ep(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     out = adminops.stop_tor()
     record_audit(db, None, user.id, "admin.tor.stop", {"stopped": out.get("stopped")})
     db.commit()
@@ -161,6 +173,8 @@ def migrate_status_ep(user: User = Depends(get_current_user), db: Session = Depe
 @router.post("/admin/migrate/run")
 def migrate_run_ep(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     out = adminops.migrate_run()
     record_audit(db, None, user.id, "admin.migrate.run", {"head": out.get("head")})
     db.commit()
@@ -303,6 +317,8 @@ def mfa_enroll(user: User = Depends(get_current_user), db: Session = Depends(get
 @router.post("/auth/mfa/verify")
 def mfa_verify(payload: dict = Body(...), user: User = Depends(get_current_user),
                db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     code = str(payload.get("code") or "").strip()
     if not user.mfa_secret or not pyotp.TOTP(user.mfa_secret).verify(code, valid_window=1):
         raise HTTPException(status_code=401, detail="Invalid MFA code")
@@ -315,6 +331,8 @@ def mfa_verify(payload: dict = Body(...), user: User = Depends(get_current_user)
 @router.post("/auth/mfa/disable")
 def mfa_disable(payload: dict = Body(...), user: User = Depends(get_current_user),
                 db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     code = str(payload.get("code") or "").strip()
     if not verify_password(str(payload.get("password") or ""), user.password_hash):
         raise HTTPException(status_code=401, detail="Password incorrect")
@@ -329,6 +347,8 @@ def mfa_disable(payload: dict = Body(...), user: User = Depends(get_current_user
 
 @router.post("/auth/mfa/login")
 def mfa_login(request: Request, payload: dict = Body(...), db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     from .security import set_token_cookie
 
     user_id = verify_mfa_token(db, str(payload.get("mfa_token") or ""))
@@ -360,6 +380,8 @@ def mfa_login(request: Request, payload: dict = Body(...), db: Session = Depends
 def mfa_regenerate_recovery(payload: dict = Body(...),
                             user: User = Depends(get_current_user),
                             db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     if not user.mfa_enabled:
         raise HTTPException(status_code=400, detail="MFA is not enabled")
     if not verify_password(str(payload.get("password") or ""), user.password_hash):
@@ -400,6 +422,8 @@ def _oidc_discovery(issuer: str):
 
 @router.get("/auth/oidc/login")
 def oidc_login(request: Request, db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     redirect_uri = str(request.base_url).rstrip("/") + "/api/v1/auth/oidc/callback"
     cfg = _oidc_cfg()
     if not cfg:
@@ -432,6 +456,8 @@ def oidc_login(request: Request, db: Session = Depends(get_db)):
 @router.get("/auth/oidc/callback")
 def oidc_callback(request: Request, code: str = Query(...), state: str = Query(...),
                   db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     redirect_uri = str(request.base_url).rstrip("/") + "/api/v1/auth/oidc/callback"
     cfg = _oidc_cfg()
     if not cfg:
@@ -509,7 +535,12 @@ def create_report(payload: dict = Body(...), user: User = Depends(get_current_us
     if not ws_id or not title:
         raise HTTPException(status_code=422, detail="workspace_id and title required")
     require_member(db, user.id, ws_id, "analyst")
-    r = Report(workspace_id=ws_id, investigation_id=payload.get("investigation_id"),
+    inv_id = payload.get("investigation_id") or None
+    if inv_id:
+        from .routes import _check_investigation
+
+        _check_investigation(db, ws_id, inv_id)
+    r = Report(workspace_id=ws_id, investigation_id=inv_id,
                title=title[:500], body=str(payload.get("body") or ""),
                status=str(payload.get("status") or "draft"), version=1,
                created_by=user.id)
@@ -696,6 +727,10 @@ async def upload_evidence(workspace_id: str = Form(...),
                           user: User = Depends(get_current_user),
                           db: Session = Depends(get_db)):
     require_member(db, user.id, workspace_id, "analyst")
+    if investigation_id:
+        from .routes import _check_investigation
+
+        _check_investigation(db, workspace_id, investigation_id)
     data = await file.read(_UPLOAD_MAX_BYTES + 1)
     if len(data) > _UPLOAD_MAX_BYTES:
         raise HTTPException(status_code=413, detail="File exceeds the 10MB limit")
@@ -829,7 +864,26 @@ def workspace_export(workspace_id: str = Query(...),
                      db: Session = Depends(get_db)):
     _admin(db, user)
     require_member(db, user.id, workspace_id, "viewer")
-    from .models import Entity, Evidence, Relationship
+    from .models import (
+        AgentRun,
+        Alert,
+        AuditEvent,
+        BenchmarkRun,
+        CollectionRun,
+        Entity,
+        EvalRun,
+        Evidence,
+        Investigation,
+        Job,
+        Observation,
+        Relationship,
+        Report,
+        ReportVersion,
+        SearchTerm,
+        Watch,
+        Workspace,
+        WorkspaceMember,
+    )
 
     def ent_out(e):
         return {"id": e.id, "type": e.type, "normalized_value": e.normalized_value,
@@ -840,18 +894,151 @@ def workspace_export(workspace_id: str = Query(...),
     def ev_out(e):
         return {"id": e.id, "source_id": e.source_id, "title": e.title,
                 "content_hash": e.content_hash, "raw_excerpt": e.raw_excerpt,
+                "investigation_id": e.investigation_id,
+                "collection_run_id": e.collection_run_id,
                 "meta": e.meta or {}, "collected_at": _iso(e.collected_at)}
 
     def rel_out(r):
         return {"id": r.id, "source_entity_id": r.source_entity_id,
                 "target_entity_id": r.target_entity_id, "type": r.type,
+                "investigation_id": r.investigation_id,
                 "confidence": r.confidence, "evidence_ids": r.evidence_ids or []}
 
+    def inv_out(i):
+        return {"id": i.id, "workspace_id": i.workspace_id, "title": i.title, "scope": i.scope,
+                "targets": i.targets or [], "status": i.status,
+                "owner_id": i.owner_id, "created_at": _iso(i.created_at),
+                "updated_at": _iso(i.updated_at)}
+
+    def run_out(r):
+        return {"id": r.id, "workspace_id": r.workspace_id, "investigation_id": r.investigation_id,
+                "job_id": r.job_id,
+                "user_id": r.user_id, "target_raw": r.target_raw,
+                "target_type": r.target_type, "status": r.status,
+                "sources": r.sources or [], "created_at": _iso(r.created_at)}
+
+    def watch_out(w):
+        return {"id": w.id, "workspace_id": w.workspace_id, "user_id": w.user_id, "target": w.target,
+                "normalized_target": w.normalized_target,
+                "target_type": w.target_type, "created_at": _iso(w.created_at)}
+
+    def obs_out(o):
+        return {"id": o.id, "workspace_id": o.workspace_id, "watch_id": o.watch_id, "target": o.target,
+                "source_id": o.source_id, "value_hash": o.value_hash,
+                "meta": o.meta or {}, "evidence_id": o.evidence_id,
+                "collected_at": _iso(o.collected_at)}
+
+    def alert_out(a):
+        return {"id": a.id, "workspace_id": a.workspace_id, "watch_id": a.watch_id, "target": a.target,
+                "change_type": a.change_type, "old_value": a.old_value,
+                "new_value": a.new_value, "dedupe_hash": a.dedupe_hash,
+                "evidence_id": a.evidence_id, "created_at": _iso(a.created_at)}
+
+    def version_out(v):
+        return {"id": v.id, "report_id": v.report_id, "version": v.version,
+                "title": v.title, "body": v.body, "status": v.status,
+                "created_by": v.created_by, "created_at": _iso(v.created_at)}
+
+    def report_out(r, versions):
+        v_out = [version_out(v) for v in versions]
+        return {"id": r.id, "workspace_id": r.workspace_id,
+                "investigation_id": r.investigation_id,
+                "title": r.title, "body": r.body, "status": r.status,
+                "version": r.version, "created_by": r.created_by,
+                "created_at": _iso(r.created_at),
+                "updated_at": _iso(r.updated_at),
+                "versions": v_out, "report_versions": v_out}
+
+    def job_out(j):
+        return {"id": j.id, "workspace_id": j.workspace_id, "kind": j.kind,
+                "payload": j.payload or {},
+                "status": j.status, "result": j.result, "error": j.error,
+                "created_by": j.created_by, "created_at": _iso(j.created_at),
+                "started_at": _iso(j.started_at), "finished_at": _iso(j.finished_at)}
+
+    def agent_run_out(a):
+        return {"id": a.id, "workspace_id": a.workspace_id, "user_id": a.user_id,
+                "agent_name": a.agent_name,
+                "target": a.target, "status": a.status, "output": a.output or {},
+                "created_at": _iso(a.created_at)}
+
+    def eval_run_out(e):
+        return {"id": e.id, "workspace_id": e.workspace_id,
+                "triggered_by": e.triggered_by,
+                "summary": e.summary or {}, "cases": e.cases or [],
+                "created_at": _iso(e.created_at)}
+
+    def bench_run_out(b):
+        return {"id": b.id, "workspace_id": b.workspace_id,
+                "triggered_by": b.triggered_by,
+                "summary": b.summary or {}, "metrics": b.metrics or {},
+                "created_at": _iso(b.created_at)}
+
+    def usage_out(u):
+        return {"id": u.id, "workspace_id": u.workspace_id, "user_id": u.user_id,
+                "provider": u.provider,
+                "model": u.model, "mode": u.mode,
+                "prompt_tokens": u.prompt_tokens,
+                "completion_tokens": u.completion_tokens,
+                "est_cost_usd": u.est_cost_usd, "created_at": _iso(u.created_at)}
+
+    def audit_out(a):
+        try:
+            detail = json.loads(a.detail or "{}")
+        except Exception:
+            detail = {"raw": a.detail}
+        return {"id": a.id, "workspace_id": a.workspace_id, "user_id": a.user_id,
+                "action": a.action, "detail": detail, "prev_hash": a.prev_hash,
+                "hash": a.hash, "created_at": _iso(a.created_at)}
+
+    def search_term_out(s):
+        return {"id": s.id, "workspace_id": s.workspace_id, "term": s.term,
+                "evidence_id": s.evidence_id,
+                "tf": s.tf}
+
+    reports = (db.query(Report).filter(Report.workspace_id == workspace_id)
+               .order_by(Report.created_at.asc()).all())
+    report_ids = [r.id for r in reports]
+    versions_by_report: dict = {}
+    report_versions = []
+    if report_ids:
+        rv_rows = (db.query(ReportVersion)
+                   .filter(ReportVersion.report_id.in_(report_ids))
+                   .order_by(ReportVersion.version.asc()).all())
+        for v in rv_rows:
+            report_versions.append(version_out(v))
+            versions_by_report.setdefault(v.report_id, []).append(v)
+
+    ws_row = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    member_rows = (db.query(WorkspaceMember)
+                   .filter(WorkspaceMember.workspace_id == workspace_id)
+                   .order_by(WorkspaceMember.created_at.asc()).all())
     bundle = {
         "workspace_id": workspace_id,
+        "workspace": ({"id": ws_row.id, "name": ws_row.name,
+                       "created_by": ws_row.created_by,
+                       "created_at": _iso(ws_row.created_at)} if ws_row else None),
+        "workspace_members": [
+            {"id": m.id, "workspace_id": m.workspace_id, "user_id": m.user_id,
+             "role": m.role, "created_at": _iso(m.created_at)} for m in member_rows
+        ],
         "entities": [ent_out(e) for e in db.query(Entity).filter(Entity.workspace_id == workspace_id).all()],
         "evidence": [ev_out(e) for e in db.query(Evidence).filter(Evidence.workspace_id == workspace_id).order_by(Evidence.collected_at.asc()).all()],
         "relationships": [rel_out(r) for r in db.query(Relationship).filter(Relationship.workspace_id == workspace_id).all()],
+        "investigations": [inv_out(i) for i in db.query(Investigation).filter(Investigation.workspace_id == workspace_id).order_by(Investigation.created_at.asc()).all()],
+        "collection_runs": [run_out(r) for r in db.query(CollectionRun).filter(CollectionRun.workspace_id == workspace_id).order_by(CollectionRun.created_at.asc()).all()],
+        "watches": [watch_out(w) for w in db.query(Watch).filter(Watch.workspace_id == workspace_id).order_by(Watch.created_at.asc()).all()],
+        "observations": [obs_out(o) for o in db.query(Observation).filter(Observation.workspace_id == workspace_id).order_by(Observation.collected_at.asc()).all()],
+        "alerts": [alert_out(a) for a in db.query(Alert).filter(Alert.workspace_id == workspace_id).order_by(Alert.created_at.asc()).all()],
+        "reports": [report_out(r, versions_by_report.get(r.id, [])) for r in reports],
+        "report_versions": report_versions,
+        "jobs": [job_out(j) for j in db.query(Job).filter(Job.workspace_id == workspace_id).order_by(Job.created_at.asc()).all()],
+        "agent_runs": [agent_run_out(a) for a in db.query(AgentRun).filter(AgentRun.workspace_id == workspace_id).order_by(AgentRun.created_at.asc()).all()],
+        "eval_runs": [eval_run_out(e) for e in db.query(EvalRun).filter(EvalRun.workspace_id == workspace_id).order_by(EvalRun.created_at.asc()).all()],
+        "benchmark_runs": [bench_run_out(b) for b in db.query(BenchmarkRun).filter(BenchmarkRun.workspace_id == workspace_id).order_by(BenchmarkRun.created_at.asc()).all()],
+        "model_usage": [usage_out(u) for u in db.query(ModelUsage).filter(ModelUsage.workspace_id == workspace_id).order_by(ModelUsage.created_at.asc()).all()],
+        "audit_events": [audit_out(a) for a in db.query(AuditEvent).filter(AuditEvent.workspace_id == workspace_id).order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc()).all()],
+        "search_terms": [search_term_out(s) for s in db.query(SearchTerm).filter(SearchTerm.workspace_id == workspace_id).all()],
         "generated_at": datetime.utcnow().isoformat() + "Z",
     }
     record_audit(db, workspace_id, user.id, "admin.workspace.export",
@@ -860,7 +1047,6 @@ def workspace_export(workspace_id: str = Query(...),
     return Response(content=json.dumps(bundle, indent=2, default=str),
                     media_type="application/json",
                     headers={"Content-Disposition": f'attachment; filename="trace-workspace-{workspace_id}.json"'})
-
 
 @router.get("/admin/agents/runs")
 def agent_runs(workspace_id: str | None = Query(default=None),
@@ -896,6 +1082,10 @@ def create_job(payload: dict = Body(...), user: User = Depends(get_current_user)
     if not ws_id or kind not in ("collect", "monitor"):
         raise HTTPException(status_code=422, detail="workspace_id and kind (collect|monitor) required")
     require_member(db, user.id, ws_id, "analyst")
+    if payload.get("investigation_id"):
+        from .routes import _check_investigation
+
+        _check_investigation(db, ws_id, payload.get("investigation_id"))
     if kind == "collect" and not str(payload.get("target") or "").strip():
         raise HTTPException(status_code=422, detail="target required for collect jobs")
     _srcs = payload.get("sources")
@@ -975,6 +1165,7 @@ async def job_stream(job_id: str, user: User = Depends(get_current_user),
 
             sdb = SessionLocal()
             try:
+                rls.set_scope(sdb, [ws_id])
                 cur = sdb.query(Job).filter(Job.id == job_id).first()
                 if not cur:
                     yield "data: {\"status\": \"missing\"}\n\n"
@@ -1012,6 +1203,8 @@ def collect_async(payload: dict = Body(...), user: User = Depends(get_current_us
 @router.post("/admin/backup/run")
 def backup_run(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     out = adminops.run_backup()
     record_audit(db, None, user.id, "admin.backup.run", {"path": out["path"]})
     db.commit()
@@ -1023,6 +1216,8 @@ def deployment_drill_ep(payload: dict = Body(default={}),
                         user: User = Depends(get_current_user),
                         db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     port = int((payload or {}).get("backend_port") or 8443)
     out = adminops.deployment_drill(backend_port=port)
     record_audit(db, None, user.id, "admin.deployment.drill",
@@ -1078,6 +1273,8 @@ def list_sessions(request: Request, user: User = Depends(get_current_user),
 @router.delete("/auth/sessions/{session_id}")
 def revoke_session(session_id: str, user: User = Depends(get_current_user),
                    db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     from .models import Session as SessionModel
 
     row = (db.query(SessionModel)
@@ -1093,6 +1290,8 @@ def revoke_session(session_id: str, user: User = Depends(get_current_user),
 @router.post("/auth/cookie-exchange")
 def cookie_exchange(request: Request, payload: dict = Body(...),
                     db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     """Exchange a legacy bearer token (e.g. SSO ?token= landing or an old
     localStorage token) for an HttpOnly cookie session."""
     from .models import Session as SessionModel
@@ -1186,7 +1385,18 @@ def _token_delivery(request, to_email, subject, link_path_token):
         client_host = request.client.host if request and request.client else ""
     except Exception:
         client_host = ""
-    if not s.smtp_host and client_host in ("127.0.0.1", "::1", "testclient"):
+    # A loopback peer is NOT proof of a local operator: behind a local
+    # reverse proxy (Caddy/nginx in the deployment templates) every external
+    # request arrives from 127.0.0.1. Returning the raw reset link there
+    # would let anyone take over any account by email. Expose the link only
+    # for the in-process test client, or for real servers that explicitly
+    # opt in with TRACE_DEV_AUTH_LINKS=1 (local single-operator dev mode).
+    dev_opt_in = os.getenv("TRACE_DEV_AUTH_LINKS", "").strip().lower() in (
+        "1", "true", "yes")
+    if not s.smtp_host and (
+        client_host == "testclient"
+        or (client_host in ("127.0.0.1", "::1") and dev_opt_in)
+    ):
         dev_url = link
     return sent, dev_url
 
@@ -1194,6 +1404,8 @@ def _token_delivery(request, to_email, subject, link_path_token):
 @router.post("/auth/password-reset/request")
 def password_reset_request(request: Request, payload: dict = Body(...),
                            db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     email = str(payload.get("email") or "").strip().lower()
     user = db.query(User).filter(User.email == email).first() if email else None
     dev_url = None
@@ -1212,6 +1424,8 @@ def password_reset_request(request: Request, payload: dict = Body(...),
 
 @router.post("/auth/password-reset/confirm")
 def password_reset_confirm(payload: dict = Body(...), db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     new_pw = str(payload.get("password") or "")
     if len(new_pw) < 10:
         raise HTTPException(status_code=422, detail="Password must be at least 10 characters")
@@ -1233,6 +1447,8 @@ def admin_password_reset_link(payload: dict = Body(...),
                               user: User = Depends(get_current_user),
                               db: Session = Depends(get_db)):
     _admin(db, user)
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     email = str(payload.get("email") or "").strip().lower()
     target = db.query(User).filter(User.email == email).first()
     if not target:
@@ -1259,6 +1475,8 @@ def email_verification_request(request: Request,
 
 @router.post("/auth/email-verification/confirm")
 def email_verification_confirm(payload: dict = Body(...), db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     user = _consume_auth_token(db, str(payload.get("token") or ""), "email_verify")
     if not user:
         raise HTTPException(status_code=400, detail="Invalid or expired verification token")
@@ -1289,6 +1507,8 @@ def _scim_user_out(u: User):
 
 @router.get("/scim/v2/Users")
 def scim_list_users(request: Request, db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     _scim_auth(request)
     users = db.query(User).all()
     return {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:ListResponse"],
@@ -1299,6 +1519,8 @@ def scim_list_users(request: Request, db: Session = Depends(get_db)):
 @router.post("/scim/v2/Users", status_code=201)
 def scim_create_user(request: Request, payload: dict = Body(...),
                      db: Session = Depends(get_db)):
+    # RLS system scope required (global/non-tenant path)
+    rls.allow_all(db)
     _scim_auth(request)
     email = str(payload.get("userName") or "").strip().lower()
     if "@" not in email:
@@ -1341,11 +1563,16 @@ def delete_workspace(workspace_id: str, user: User = Depends(get_current_user),
                       WorkspaceMember.user_id == user.id).first())
     if not member or member.role != "owner":
         raise HTTPException(status_code=403, detail="Only the workspace owner can delete it")
-    from .models import (AgentRun, Alert, BenchmarkRun, Entity, EvalRun, Evidence,
-                         Investigation, Job, Observation, Relationship, Report,
-                         SearchTerm, Watch)
+    from .models import (AgentRun, Alert, AuditEvent, BenchmarkRun, CollectionRun, Entity,
+                         EvalRun, Evidence, Investigation, Job, ModelUsage,
+                         Observation, Relationship, Report, SearchTerm, Watch)
 
-    record_audit(db, workspace_id, user.id, "workspace.delete", {"name": ws.name})
+    # Owner verified above; widen DB scope for the erasure transaction so the
+    # global accountability record (workspace_id NULL) and workspace-scoped
+    # audit rows can be handled under PostgreSQL RLS.
+    rls.allow_all(db)
+    record_audit(db, None, user.id, "workspace.delete",
+                 {"workspace_id": workspace_id, "name": ws.name})
     db.flush()
     from .models import ReportVersion as _RV
 
@@ -1353,9 +1580,9 @@ def delete_workspace(workspace_id: str, user: User = Depends(get_current_user),
         _RV.report_id.in_(
             db.query(Report.id).filter(Report.workspace_id == workspace_id))
     ).delete(synchronize_session=False)
-    for model in (SearchTerm, AgentRun, EvalRun, BenchmarkRun, Job, Report,
-                  Alert, Observation, Watch, Relationship, Evidence, Entity,
-                  Investigation):
+    for model in (SearchTerm, AgentRun, EvalRun, BenchmarkRun, ModelUsage, Job,
+                  Report, Alert, Observation, Watch, Relationship, Evidence,
+                  CollectionRun, Entity, Investigation):
         db.query(model).filter(model.workspace_id == workspace_id).delete(
             synchronize_session=False)
     # report_versions hang off reports: delete via report ids first
@@ -1367,6 +1594,10 @@ def delete_workspace(workspace_id: str, user: User = Depends(get_current_user),
     ).delete(synchronize_session=False)
     db.query(WorkspaceMember).filter(
         WorkspaceMember.workspace_id == workspace_id).delete(synchronize_session=False)
+    # Erase workspace-scoped audit trail too; the global chain keeps the
+    # workspace.delete accountability event above.
+    db.query(AuditEvent).filter(
+        AuditEvent.workspace_id == workspace_id).delete(synchronize_session=False)
     db.delete(ws)
     db.commit()
     return {"deleted": True, "id": workspace_id}

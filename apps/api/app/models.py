@@ -1,8 +1,9 @@
 """SQLAlchemy models. No Postgres-only SQL/types in core paths."""
 import hashlib
 import json
+import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import (
     JSON,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import relationship
 
@@ -115,6 +117,7 @@ class CollectionRun(Base):
     investigation_id = Column(
         String(32), ForeignKey("investigations.id"), nullable=True, index=True
     )
+    job_id = Column(String(32), nullable=True, index=True)
     user_id = Column(String(32), ForeignKey("users.id"), nullable=True)
     target_raw = Column(String(2000), nullable=False)
     target_type = Column(String(32), nullable=False)
@@ -285,34 +288,70 @@ def audit_hash(prev_hash, workspace_id, user_id, action, detail, created_at_iso)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+_AUDIT_LOCK = threading.RLock()
+
+
+def _audit_dialect(db):
+    try:
+        bind = db.get_bind()
+        return bind.dialect.name if bind is not None and bind.dialect is not None else ""
+    except Exception:
+        return ""
+
+
 def record_audit(db, workspace_id, user_id, action, detail_dict=None):
+    """Append one hash-chained audit event, serialized across writers.
+
+    Serialization strategy:
+    - A process-wide RLock covers read-tail + insert so in-process callers
+      cannot interleave.
+    - PostgreSQL: take a transaction-scoped advisory lock keyed by chain scope
+      ('trace-audit:' + workspace_id or 'global') before reading the tail.
+      The xact lock is held until the caller's commit, so other sessions and
+      processes block until the new row is visible.
+    - SQLite: execute a harmless no-op UPDATE first to acquire the database
+      write lock before reading the tail. Other writers wait on busy_timeout
+      until this transaction commits, so they cannot read a stale tail.
+    A single timestamp is used per event and bumped by 1 microsecond when it
+    would collide with the previous row, so insertion order matches
+    verify_audit_chain's (created_at asc, id asc) order.
+    """
     detail = json.dumps(detail_dict or {}, sort_keys=True, default=str)
     # Chain is per (workspace_id) scope; None scope = global/auth chain.
-    last = (
-        db.query(AuditEvent)
-        .filter(AuditEvent.workspace_id == workspace_id)
-        .order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
-        .first()
-    )
-    # Ordering by created_at alone is unstable within same timestamp; callers
-    # commit promptly. For verification we recompute in insertion order using
-    # rowid via ordering by created_at,id hash-chained consistently with the
-    # prev_hash stored on each row (verification follows stored prev_hash).
-    prev_hash = last.hash if last else GENESIS_HASH
-    now = _now()
-    ev_hash = audit_hash(prev_hash, workspace_id, user_id, action, detail, now.isoformat())
-    ev = AuditEvent(
-        workspace_id=workspace_id,
-        user_id=user_id,
-        action=action,
-        detail=detail,
-        prev_hash=prev_hash,
-        hash=ev_hash,
-        created_at=now,
-    )
-    db.add(ev)
-    db.flush()
-    return ev
+    scope = "trace-audit:" + (str(workspace_id) if workspace_id else "global")
+    with _AUDIT_LOCK:
+        dialect = _audit_dialect(db)
+        if dialect == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:scope))"),
+                {"scope": scope},
+            )
+        elif dialect == "sqlite":
+            # Acquire SQLite's write lock before reading the current tail.
+            db.execute(text("UPDATE audit_events SET prev_hash = prev_hash WHERE 0"))
+        last = (
+            db.query(AuditEvent)
+            .filter(AuditEvent.workspace_id == workspace_id)
+            .order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
+            .first()
+        )
+        prev_hash = last.hash if last else GENESIS_HASH
+        now = _now()
+        if last is not None and last.created_at is not None and now <= last.created_at:
+            now = last.created_at + timedelta(microseconds=1)
+        ev_hash = audit_hash(prev_hash, workspace_id, user_id, action, detail, now.isoformat())
+        ev = AuditEvent(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            action=action,
+            detail=detail,
+            prev_hash=prev_hash,
+            hash=ev_hash,
+            created_at=now,
+        )
+        db.add(ev)
+        db.flush()
+        return ev
 
 
 class AppSetting(Base):
@@ -414,6 +453,12 @@ class Job(Base):
     created_at = Column(DateTime, nullable=False, default=_now, index=True)
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
+    # Lease-based worker ownership + retry bookkeeping.
+    worker_id = Column(String(128), nullable=True)
+    lease_expires_at = Column(DateTime, nullable=True)
+    heartbeat_at = Column(DateTime, nullable=True)
+    attempts = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    max_attempts = Column(Integer, nullable=False, default=3, server_default=text("3"))
 
 
 class SearchTerm(Base):

@@ -4,7 +4,7 @@
 
 TRACE runs as **native processes** — Python 3.12 API (FastAPI + uvicorn), Next.js 15 web workstation (Node 22), native PostgreSQL or local SQLite, and an optional local Tor sidecar.
 
-**Status honesty:** this repository documents the final verified product state. The module-by-module registry with exact commands, dates, and pass/fail counts is [`STATUS.md`](STATUS.md); where a capability is only partially verified or has a known limit, that is stated explicitly there and in the relevant doc. TRACE has not had a clean-host production install drill, a sustained-load soak, or an external penetration test; see [Known limits](#known-limits).
+**Status honesty:** this repository documents the final verified product state. The module-by-module registry with exact commands, dates, and pass/fail counts is [`STATUS.md`](STATUS.md); where a capability is only partially verified or has a known limit, that is stated explicitly there and in the relevant doc. On 2026-12-16 a fresh-directory production install drill, a 3-minute PostgreSQL sustained-load soak, a PostgreSQL backup/restore drill, Bandit SAST, a DAST smoke run and an internal adversarial review were executed; **no separate-machine service-manager/TLS-proxy install, multi-hour soak, or independent external penetration test** has been done; see [Known limits](#known-limits).
 
 ## Capabilities
 
@@ -72,24 +72,30 @@ Full option list: [`.env.example`](.env.example) and [`docs/DEPLOYMENT.md`](docs
 
 | Check | Command | Latest observed result |
 |---|---|---|
-| Backend suite | `cd apps/api && .venv\Scripts\python -m pytest tests -q` | 168 passed (Python 3.12; see [`STATUS.md`](STATUS.md) evidence log) |
+| Backend suite | `cd apps/api && .venv\Scripts\python -m pytest tests -q` | 226 passed, 1 skipped (Python 3.12; optional PG RLS test runs when a PG test DB is provided; see [`STATUS.md`](STATUS.md) evidence log) |
+| Frontend unit/component tests | `cd apps/web && npm test` | 77 passed in 3 files (Vitest + jsdom + React Testing Library) |
 | Frontend typecheck | `cd apps/web && npm run typecheck` | exit 0 |
 | Frontend build | `cd apps/web && npm run build` | exit 0 (Next 15.5.29) |
-| Dependency audit | `pip_audit -r requirements.txt` | no known vulnerabilities |
-| CI | `.github/workflows/ci.yml` (GitHub Actions) | jobs: `changes`, `backend` (Python 3.12), `frontend` (Node 22), `security` (gitleaks + pip-audit), `docs` (YAML + internal links) |
+| SAST / dependency / secret scans | `bandit -q -r app -x __pycache__ -ll`, `pip_audit -r requirements.txt`, `gitleaks` | Bandit exit 0 (0 Medium/High); pip-audit no known vulnerabilities; gitleaks clean |
+| DAST smoke | `scripts/dast_smoke.py --api-url ... --web-url ...` | 43/43 passed against local API + Next production build (exit 0) |
+| CI | `.github/workflows/ci.yml` (GitHub Actions) | jobs: `changes`, `backend` (Python 3.12 + Bandit + pytest), `frontend` (Node 22 + typecheck + Vitest + build), `dast` (API DAST smoke), `security` (gitleaks + pip-audit), `docs` (YAML + internal links) |
 | Browser QA | `apps/api/scripts/probe_visual.py`, `probe_admin.py` (Playwright, QA-only dependency) | all views verified, 0 page errors |
-| Benchmarks | Dashboard Control Center → Benchmarks (`POST /api/v1/admin/benchmark/run`) | measured in-browser: health p95 2.82 ms, search p95 8.58 ms, graph p95 11.6 ms, concurrent-8 search p95 75.78 ms — see [`docs/PERFORMANCE_REPORT.md`](docs/PERFORMANCE_REPORT.md) |
-| AI evals | Dashboard → Evals (`POST /api/v1/admin/eval/run`) | 5/5 deterministic cases pass (extractive and live LLM) |
+| Benchmarks | Dashboard Control Center -> Benchmarks (`POST /api/v1/admin/benchmark/run`) | measured in-browser: health p95 2.82 ms, search p95 8.58 ms, graph p95 11.6 ms, concurrent-8 search p95 75.78 ms -> see [`docs/PERFORMANCE_REPORT.md`](docs/PERFORMANCE_REPORT.md) |
+| Sustained-load soak (PostgreSQL 16) | `scripts/soak_test.py --duration 180 --concurrency 8` | 5,719 requests, 100% 2xx, 0 errors, 31.74 rps, p95 611.6 ms, working set +3.9 MB |
+| PostgreSQL restore drill | `apps/api/scripts/pg_restore_drill.py` | exit 0 - row counts, 19 RLS policies, audit chains, app boot verified (~101 s) |
+| Clean-host-style install drill | fresh directory + fresh venv + `npm ci`/build + production API/web | exit 0 - API + web HTTP/CSP/header/export/audit checks passed (same host, SQLite, no service manager/TLS proxy binary) |
+| AI evals | Dashboard -> Evals (`POST /api/v1/admin/eval/run`) | 5/5 deterministic cases pass (extractive and live LLM) |
 
 CI runs automatically on push and pull request (backend Python 3.12 only; `fastapi==0.168.1` requires Python ≥ 3.11).
 
 ## Known limits
 
-- No clean-host production install drill (service manager + TLS proxy + native PostgreSQL) has been executed end to end; generated configs and preflight checks are documented.
-- Postgres backup/restore procedure is documented; only the SQLite backup drill was executed (no PostgreSQL on the dev host).
-- Sustained-load/soak testing has not been run; benchmark numbers are in-process latency on the demo dataset.
-- No frontend unit test runner; frontend verification is typecheck, production build and Playwright browser probes.
-- No PostgreSQL row-level security (tenant isolation is application-enforced), no per-host rate limiter (robots.txt is enforced), no SAST/DAST/penetration test.
+- Separate-machine clean-host install with a registered service manager (systemd/NSSM) and live TLS reverse-proxy binary (Caddy/nginx) has not been executed; the fresh-directory production install drill used SQLite and app-layer HTTP checks on the same host. PostgreSQL 16 RLS/migrations/restore drill were verified separately on this host.
+- Sustained-load soak was a 3-minute single-process PostgreSQL run; multi-hour soak, multi-process load, and reverse-proxy end-to-end latency are unmeasured. Benchmark numbers are in-process latency on the demo dataset.
+- SQLite has no Row-Level Security (PostgreSQL RLS `0004_rls` covers 19 tenant tables); RLS system-scope sessions (worker/scripts) default to `*`.
+- SSRF DNS pinning applies to direct HTTP fetches; with `TRACE_PROXY_URL` the trusted proxy resolves hostnames remotely. The outbound limiter (`outbound.py`) is in-process and HTTP-only; active sources (`host_probe`, `subdomain_enum`) are denied unless `TRACE_ACTIVE_SCOPE` authorizes the target; TRACE is not a comprehensive penetration-testing tool.
+- CSP (Next.js + generated proxy templates) uses `'unsafe-inline'` for Next.js compatibility. Raw reset/verification links require `TRACE_DEV_AUTH_LINKS=1` on loopback (never in production).
+- No independent external penetration test, external security certification, or bug bounty has been performed; an internal adversarial review + Bandit SAST + DAST smoke + gitleaks/pip-audit are baseline checks. See [`SECURITY.md`](SECURITY.md).
 - Autonomous multi-step agents (free-acting graph analyst / report writer) are planned; the current agents are deterministic.
 - See [`STATUS.md`](STATUS.md) for the full list of deviations and honest scope notes.
 

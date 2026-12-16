@@ -52,6 +52,7 @@ def test_socks5_tunnel_and_probe():
 
 
 def test_host_probe_tunnels_via_proxy(monkeypatch):
+    monkeypatch.setenv("TRACE_ACTIVE_SCOPE", "93.184.216.0/24")
     seen = {}
 
     class _DummySock:
@@ -73,6 +74,8 @@ def test_host_probe_tunnels_via_proxy(monkeypatch):
 
 
 def test_host_probe_fails_closed_when_tunnel_dead(monkeypatch):
+    monkeypatch.setenv("TRACE_ACTIVE_SCOPE", "93.184.216.0/24")
+
     def boom(*a, **k):
         raise OSError("proxy unreachable")
     monkeypatch.setattr(_c, "_tunneled_connect", boom)

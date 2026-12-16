@@ -26,8 +26,8 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from . import ssrf
-from .config import get_settings
+from . import outbound, ssrf
+from .config import active_scope_allows, active_scope_configured, get_settings
 
 
 def _proxy_url():
@@ -625,6 +625,56 @@ def robots_allows(robots_text: str, path: str, user_agent: str = TRACE_USER_AGEN
     return allowed
 
 
+def robots_crawl_delay(robots_text: str, user_agent: str = TRACE_USER_AGENT):
+    """Parse non-standard ``Crawl-delay`` seconds for our user agent.
+
+    Group selection mirrors robots_allows: the most specific matching
+    User-agent group wins, with ``*`` as fallback. Returns float or None.
+    """
+    groups = []
+    agents, delays, seen_directive = [], [], False
+    for raw in (robots_text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        key = key.strip().lower()
+        val = val.strip()
+        if key == "user-agent":
+            if seen_directive:
+                groups.append((agents, delays))
+                agents, delays, seen_directive = [], [], False
+            if val:
+                agents.append(val.lower())
+        elif key in ("disallow", "allow", "crawl-delay"):
+            if not agents:
+                continue
+            seen_directive = True
+            if key == "crawl-delay":
+                try:
+                    d = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if d >= 0:
+                    delays.append(d)
+    if agents or delays:
+        groups.append((agents, delays))
+    ua = (user_agent or "").lower()
+    wildcard, specific, best = [], None, -1
+    for agent_tokens, group_delays in groups:
+        for token in agent_tokens:
+            if token == "*":
+                wildcard.extend(group_delays)
+            elif token and token in ua:
+                if specific is None or len(token) > best:
+                    best = len(token)
+                    specific = list(group_delays)
+                elif len(token) == best:
+                    specific.extend(group_delays)
+    chosen = specific if specific is not None else wildcard
+    return max(chosen) if chosen else None
+
+
 def _check_robots(url: str):
     """Fetch + evaluate robots.txt for `url` (SSRF-validated).
 
@@ -654,6 +704,14 @@ def _check_robots(url: str):
     if 400 <= status < 500:
         meta["robots"] = f"http_{status}_allow"
         return True, "robots_absent_allow", excerpt, meta
+    # Honor robots.txt Crawl-delay per host (capped) via the outbound limiter;
+    # every fetch_validated call then waits for that host before connecting.
+    delay = robots_crawl_delay(excerpt, TRACE_USER_AGENT)
+    if delay is not None and p.hostname:
+        try:
+            outbound.set_crawl_delay(p.hostname, min(delay, 60.0))
+        except Exception:
+            pass
     path = p.path or "/"
     if p.query:
         path = path + "?" + p.query
@@ -1356,6 +1414,9 @@ def domain_discovery_source(ctx) -> SourceResult:
 # (candidate domains, Wikidata official website, web-search hits). Crawling
 # is polite and bounded: same-host only, depth <= 2, per-host delay,
 # robots.txt enforced (cached per host), SSRF-validated fetches only.
+# Crawler outbound politeness is governed by robots.txt Crawl-delay + the
+# outbound limiter + SSRF pinning (not the active-scope allowlist, which
+# applies to host_probe/subdomain_enum active probing).
 # Pages land in the local evidence store and are ranked by the local BM25
 # search index (see routes.search) — coverage is exactly what was crawled.
 
@@ -1733,7 +1794,7 @@ def _favicon_hashes(content: bytes) -> dict:
 
     return {
         "mmh3_shodan": _mmh3_x86_32(base64.b64encode(content)),
-        "md5": hashlib.md5(content).hexdigest(),
+        "md5": hashlib.md5(content, usedforsecurity=False).hexdigest(),
         "sha256_16": hashlib.sha256(content).hexdigest()[:16],
     }
 
@@ -2339,6 +2400,14 @@ def subdomain_enum_source(ctx) -> SourceResult:
     domain = ctx.get("domain") or ctx.get("host") or ""
     if not domain:
         return SourceResult("subdomain_enum", "unavailable", error="No domain target")
+    if not active_scope_configured():
+        return SourceResult("subdomain_enum", "unavailable",
+                            error="Active scope not configured (set TRACE_ACTIVE_SCOPE=...)")
+    if not active_scope_allows(domain):
+        return SourceResult("subdomain_enum", "unavailable",
+                            error=("Target not authorized by active scope "
+                                   f"(TRACE_ACTIVE_SCOPE): {str(domain)[:200]}"),
+                            meta={"active_scope": True})
     from concurrent.futures import ThreadPoolExecutor
     import uuid as _uuid
 
@@ -2557,6 +2626,15 @@ def host_probe_source(ctx) -> SourceResult:
     if not _host_probe_enabled():
         return SourceResult("host_probe", "unavailable",
                             error="Host probing disabled (TRACE_HOST_PROBE=0)")
+    scope_target = ctx.get("ip") or ctx.get("domain") or ctx.get("host") or ""
+    if not active_scope_configured():
+        return SourceResult("host_probe", "unavailable",
+                            error="Active scope not configured (set TRACE_ACTIVE_SCOPE=...)")
+    if not scope_target or not active_scope_allows(scope_target):
+        return SourceResult("host_probe", "unavailable",
+                            error=("Target not authorized by active scope "
+                                   f"(TRACE_ACTIVE_SCOPE): {str(scope_target or 'unknown')[:200]}"),
+                            meta={"active_scope": True})
     _proxy = _proxy_url()  # when set, probes tunnel through it (concealment)
     host = ctx.get("domain") or ctx.get("host") or ""
     skipped_private = 0
@@ -3568,16 +3646,21 @@ def _rel_dict(r):
 
 
 def process_collection(db, workspace_id, investigation_id, user_id, target_raw,
-                       sources=None):
+                       sources=None, job_id=None):
     """Run planned sources, persist run/evidence/entities/relationships.
 
     Returns dict(run_id, sources, evidence_ids, entities, relationships).
+    When invoked from a queued Job, `job_id` links the CollectionRun to it so
+    a retried job can clean up partial evidence from prior attempts (the
+    worker deletes prior runs/evidence/search terms before re-running; remote
+    network sources are simply re-fetched).
     """
     from .models import CollectionRun, Evidence
 
     target_type, ctx = classify_target(target_raw)
     ctx["_target_type"] = target_type
     run = CollectionRun(workspace_id=workspace_id, investigation_id=investigation_id,
+                        job_id=job_id,
                         user_id=user_id, target_raw=target_raw,
                         target_type=target_type, status="completed", sources=[])
     db.add(run)

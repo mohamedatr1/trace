@@ -121,6 +121,8 @@ def test_username_collect_persists_person_and_profile(client, user_a, workspace_
 # ------------------------------- subdomain enum -------------------------------
 
 def test_subdomain_enum_wordlist_and_axfr(monkeypatch):
+    # Active sources are denied unless TRACE_ACTIVE_SCOPE authorizes the target.
+    monkeypatch.setenv("TRACE_ACTIVE_SCOPE", "example.com")
     table = {
         "www.example.com": [{"rdtype": "A", "value": "93.184.216.34"}],
         "api.example.com": [{"rdtype": "CNAME", "value": "lb.example.net"}],
@@ -138,6 +140,8 @@ def test_subdomain_enum_wordlist_and_axfr(monkeypatch):
 
 
 def test_subdomain_collect_persists(client, user_a, workspace_a, monkeypatch):
+    monkeypatch.setenv("TRACE_ACTIVE_SCOPE", "example.com,93.184.216.0/24")
+
     def fake_dns(name, rdtypes=("A", "AAAA", "CNAME", "MX", "NS", "TXT")):
         if name == "example.com":
             return [{"rdtype": "A", "value": "93.184.216.34"}]
@@ -164,6 +168,7 @@ def test_subdomain_collect_persists(client, user_a, workspace_a, monkeypatch):
 # ------------------------------- host probe / internetdb -------------------------------
 
 def test_host_probe_stubbed(monkeypatch):
+    monkeypatch.setenv("TRACE_ACTIVE_SCOPE", "example.com")
     monkeypatch.setattr(_c, "dns_records", lambda name, rdtypes=("A", "AAAA"):
                         [{"rdtype": "A", "value": "93.184.216.34"}])
 
@@ -183,6 +188,8 @@ def test_host_probe_stubbed(monkeypatch):
 
 
 def test_host_probe_fails_closed_when_tunnel_dead(monkeypatch):
+    monkeypatch.setenv("TRACE_ACTIVE_SCOPE", "93.184.216.0/24")
+
     def boom(*a, **k):
         raise OSError("proxy unreachable")
     monkeypatch.setattr(_c, "_tunneled_connect", boom)

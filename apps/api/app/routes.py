@@ -4,13 +4,15 @@ import hashlib
 import io
 import json
 import re
+import threading
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from . import collectors, llm
+from . import collectors, llm, rls
 from .db import get_db
 from .config import get_settings
 from .models import (
@@ -131,6 +133,25 @@ def _paginate(query, limit, offset):
     return rows, total
 
 
+_CSV_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(cell):
+    """Neutralize spreadsheet formula injection in a CSV cell.
+
+    Any string starting with = + - @ tab or CR (also after leading
+    whitespace) is prefixed with a single quote. Non-strings and benign
+    strings are returned unchanged.
+    """
+    if isinstance(cell, str) and cell:
+        if cell[0] in _CSV_FORMULA_LEAD:
+            return "'" + cell
+        stripped = cell.lstrip(" \t\r\n")
+        if stripped and stripped[0] in ("=", "+", "-", "@"):
+            return "'" + cell
+    return cell
+
+
 def _check_investigation(db, workspace_id, investigation_id):
     if not investigation_id:
         return None
@@ -156,33 +177,48 @@ def _member_workspaces(db, user_id):
 
 # ------------------------------- auth -------------------------------
 
+# Serializes the first-user owner bootstrap decision across threads (and via a
+# PostgreSQL advisory xact lock across processes) so two concurrent signups on
+# a fresh database cannot both become platform owner.
+_BOOTSTRAP_LOCK = threading.Lock()
+
+
 @router.post("/auth/register", status_code=201)
 def register(request: Request, body: RegisterIn, db: Session = Depends(get_db)):
+    # Public signup creates a user, workspace, membership and global audit row.
+    rls.allow_all(db)
     email = (body.email or "").strip().lower()
     if "@" not in email or not body.password:
         raise HTTPException(status_code=400, detail="Valid email and password required")
     if len(body.password) < 10:
         raise HTTPException(status_code=422,
                             detail="Password must be at least 10 characters")
-    existing = db.query(User).filter(User.email == email).first()
-    if existing:
-        raise HTTPException(status_code=409, detail="Email already registered")
-    # First account on a fresh install becomes platform owner (dashboard admin);
-    # everyone else registers as analyst and is elevated explicitly.
-    _is_first_user = db.query(User).count() == 0
-    user = User(email=email, password_hash=hash_password(body.password),
-                display_name=body.display_name,
-                role="owner" if _is_first_user else "analyst")
-    db.add(user)
-    db.flush()
-    ws = Workspace(name="Default Workspace", created_by=user.id)
-    db.add(ws)
-    db.flush()
-    db.add(WorkspaceMember(workspace_id=ws.id, user_id=user.id, role="owner"))
-    db.flush()
-    token = create_session(db, user.id)
-    record_audit(db, None, user.id, "auth.register", {"email": email, "workspace_id": ws.id})
-    db.commit()
+    with _BOOTSTRAP_LOCK:
+        try:
+            if db.get_bind().dialect.name == "postgresql":
+                db.execute(text("SELECT pg_advisory_xact_lock(hashtext('trace-bootstrap'))"))
+        except Exception:
+            pass
+        existing = db.query(User).filter(User.email == email).first()
+        if existing:
+            raise HTTPException(status_code=409, detail="Email already registered")
+        # First account on a fresh install becomes platform owner (dashboard admin);
+        # everyone else registers as analyst and is elevated explicitly.
+        _is_first_user = db.query(User).count() == 0
+        user = User(email=email, password_hash=hash_password(body.password),
+                    display_name=body.display_name,
+                    role="owner" if _is_first_user else "analyst")
+        db.add(user)
+        db.flush()
+        ws = Workspace(name="Default Workspace", created_by=user.id)
+        db.add(ws)
+        db.flush()
+        db.add(WorkspaceMember(workspace_id=ws.id, user_id=user.id, role="owner"))
+        db.flush()
+        token = create_session(db, user.id)
+        record_audit(db, None, user.id, "auth.register",
+                     {"email": email, "workspace_id": ws.id})
+        db.commit()
     resp = JSONResponse(status_code=201, content={
         "access_token": token, "user": _user_out(user).model_dump(mode="json")})
     return set_token_cookie(resp, token, request)
@@ -190,6 +226,8 @@ def register(request: Request, body: RegisterIn, db: Session = Depends(get_db)):
 
 @router.post("/auth/login")
 def login(request: Request, body: LoginIn, db: Session = Depends(get_db)):
+    # Public login touches users/login_attempts and the global audit chain.
+    rls.allow_all(db)
     from datetime import timedelta
 
     settings = get_settings()
@@ -238,6 +276,8 @@ def me(user: User = Depends(get_current_user)):
 @router.post("/auth/logout")
 def logout(token: str | None = Depends(get_bearer), user: User = Depends(get_current_user),
            db: Session = Depends(get_db)):
+    # Logout writes a global audit event (workspace_id NULL -> system scope).
+    rls.allow_all(db)
     invalidate_session(db, token)
     record_audit(db, None, user.id, "auth.logout", {})
     db.commit()
@@ -249,6 +289,8 @@ def logout(token: str | None = Depends(get_bearer), user: User = Depends(get_cur
 @router.post("/workspaces", status_code=201)
 def create_workspace(body: WorkspaceIn, user: User = Depends(get_current_user),
                      db: Session = Depends(get_db)):
+    # The new workspace id is not yet in the caller's RLS scope.
+    rls.allow_all(db)
     ws = Workspace(name=body.name, created_by=user.id)
     db.add(ws)
     db.flush()
@@ -376,9 +418,9 @@ def list_sources(user: User = Depends(get_current_user), db: Session = Depends(g
     ws_ids = [m.workspace_id for m in _member_workspaces(db, user.id)]
     out = []
     for entry in collectors.SOURCE_REGISTRY:
-        q = db.query(Evidence).filter(Evidence.source_id == entry["source_id"])
-        if ws_ids:
-            q = q.filter(Evidence.workspace_id.in_(ws_ids))
+        q = db.query(Evidence).filter(
+            Evidence.source_id == entry["source_id"],
+            Evidence.workspace_id.in_(ws_ids))
         count = q.count()
         last = q.order_by(Evidence.collected_at.desc()).first()
         out.append({
@@ -650,6 +692,7 @@ def get_entity(entity_id: str, user: User = Depends(get_current_user),
     require_member(db, user.id, ent.workspace_id, "viewer")
     rels = (
         db.query(Relationship)
+        .filter(Relationship.workspace_id == ent.workspace_id)
         .filter((Relationship.source_entity_id == entity_id)
                 | (Relationship.target_entity_id == entity_id))
         .all()
@@ -659,7 +702,8 @@ def get_entity(entity_id: str, user: User = Depends(get_current_user),
     for r in rels:
         other_id = r.target_entity_id if r.source_entity_id == entity_id else r.source_entity_id
         direction = "out" if r.source_entity_id == entity_id else "in"
-        other = db.query(Entity).filter(Entity.id == other_id).first()
+        other = db.query(Entity).filter(
+            Entity.id == other_id, Entity.workspace_id == ent.workspace_id).first()
         rel_out.append({
             "direction": direction, "type": r.type,
             "other": _ent_out(other) if other else {"id": other_id},
@@ -671,7 +715,8 @@ def get_entity(entity_id: str, user: User = Depends(get_current_user),
             evidence_ids.add(ev.id)
     ev_rows = []
     for eid in evidence_ids:
-        ev = db.query(Evidence).filter(Evidence.id == eid).first()
+        ev = db.query(Evidence).filter(
+            Evidence.id == eid, Evidence.workspace_id == ent.workspace_id).first()
         if ev:
             ev_rows.append(_ev_out(ev))
     out = _ent_out(ent)
@@ -796,7 +841,8 @@ def graph(workspace_id: str | None = Query(default=None),
         ent_ids.add(r.target_entity_id)
     if investigation_id:
         for ev in db.query(Evidence).filter(
-                Evidence.investigation_id == investigation_id).all():
+                Evidence.investigation_id == investigation_id,
+                Evidence.workspace_id.in_(ws_filter)).all():
             ent_ids.update((ev.meta or {}).get("entity_ids", []) or [])
     if not investigation_id:
         all_ents = db.query(Entity).filter(Entity.workspace_id.in_(ws_filter)).all()
@@ -805,7 +851,9 @@ def graph(workspace_id: str | None = Query(default=None),
 
     entities_by_id = {}
     if ent_ids:
-        for e in db.query(Entity).filter(Entity.id.in_(ent_ids)).all():
+        for e in db.query(Entity).filter(
+                Entity.id.in_(ent_ids),
+                Entity.workspace_id.in_(ws_filter)).all():
             entities_by_id[e.id] = e
 
     degree: dict[str, int] = {}
@@ -1128,7 +1176,8 @@ def export_report(investigation_id: str, format: str = Query(default="json"),
                        | (Evidence.investigation_id.is_(None)))
     evidences = ev_q.order_by(Evidence.collected_at.asc()).all()
     runs = db.query(CollectionRun).filter(
-        CollectionRun.investigation_id == investigation_id).order_by(
+        CollectionRun.investigation_id == investigation_id,
+        CollectionRun.workspace_id == ws_id).order_by(
         CollectionRun.created_at.asc()).all()
     timeline = []
     timeline.append({"at": _iso(inv.created_at), "kind": "investigation.created",
@@ -1160,18 +1209,22 @@ def export_report(investigation_id: str, format: str = Query(default="json"),
     if fmt == "csv":
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["section", "id", "title_or_type", "source_id", "content_hash",
-                    "collected_at", "detail"])
+
+        def _row(cells):
+            w.writerow([_csv_safe(cell) for cell in cells])
+
+        _row(["section", "id", "title_or_type", "source_id", "content_hash",
+              "collected_at", "detail"])
         for e in entities:
-            w.writerow(["entity", e.id, e.normalized_value, "", "", _iso(e.last_seen), e.type])
+            _row(["entity", e.id, e.normalized_value, "", "", _iso(e.last_seen), e.type])
         for r in rels:
-            w.writerow(["relationship", r.id, r.type, "", "", _iso(r.last_seen),
-                        f"{r.source_entity_id} -> {r.target_entity_id} ev={','.join(r.evidence_ids or [])}"])
+            _row(["relationship", r.id, r.type, "", "", _iso(r.last_seen),
+                  f"{r.source_entity_id} -> {r.target_entity_id} ev={','.join(r.evidence_ids or [])}"])
         for ev in evidences:
-            w.writerow(["evidence", ev.id, ev.title, ev.source_id, ev.content_hash,
-                        _iso(ev.collected_at), (ev.raw_excerpt or "")[:500]])
+            _row(["evidence", ev.id, ev.title, ev.source_id, ev.content_hash,
+                  _iso(ev.collected_at), (ev.raw_excerpt or "")[:500]])
         for t in timeline:
-            w.writerow(["timeline", t["id"], t["title"], t["kind"], "", t["at"], ""])
+            _row(["timeline", t["id"], t["title"], t["kind"], "", t["at"], ""])
         return Response(content=buf.getvalue(), media_type="text/csv",
                         headers={"Content-Disposition": f'attachment; filename="{fname}.csv"'})
     if fmt == "pdf":

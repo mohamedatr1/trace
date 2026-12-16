@@ -57,7 +57,8 @@ def test_allows_public():
 
 def test_redirect_to_private_blocked():
     def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url) == "http://public.example/start":
+        if (request.headers.get("host") == "public.example"
+                and request.url.path == "/start"):
             return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret"})
         return httpx.Response(200, text="should not reach")
 
@@ -70,8 +71,8 @@ def test_redirect_to_private_blocked():
 
 def test_redirect_count_and_public_fetch():
     def handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if url == "http://public.example/start":
+        if (request.headers.get("host") == "public.example"
+                and request.url.path == "/start"):
             return httpx.Response(302, headers={"Location": "http://public.example/final"})
         return httpx.Response(200, text="<title>ok</title>hello")
 
@@ -101,3 +102,145 @@ def test_is_blocked_ip_ranges():
         assert ssrf.is_blocked_ip(ip), ip
     assert not ssrf.is_blocked_ip("93.184.216.34")
     assert not ssrf.is_blocked_ip("8.8.8.8")
+
+
+# --------------------------- pinned-IP / DNS rebinding ---------------------------
+
+PUBLIC_V6 = "2606:4700:4700::1111"
+
+
+def test_dns_rebinding_cannot_redirect_connection_to_private_ip():
+    calls = []
+
+    def resolver(host):
+        calls.append(host)
+        # Public at validation time; hostile private answer on any later lookup.
+        return [PUBLIC] if len(calls) == 1 else ["127.0.0.1"]
+
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["host"] = request.headers.get("host")
+        seen["ext"] = dict(request.extensions)
+        return httpx.Response(200, text="ok")
+
+    out = ssrf.fetch_validated(
+        "http://rebind.example/data", resolver=resolver,
+        transport=httpx.MockTransport(handler))
+    assert out["status_code"] == 200
+    assert out["final_url"] == "http://rebind.example/data"
+    # Resolved exactly once for the single hop; request connected to the
+    # validated IP literal, never to the hostname or the rebound private IP.
+    assert calls == ["rebind.example"]
+    assert seen["url"] == f"http://{PUBLIC}/data"
+    assert seen["host"] == "rebind.example"
+    assert seen["ext"].get("sni_hostname") == "rebind.example"
+    assert "127.0.0.1" not in seen["url"]
+
+
+def test_https_pins_ip_and_sets_sni_and_host_header():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["scheme"] = request.url.scheme
+        seen["host"] = request.headers.get("host")
+        seen["sni"] = request.extensions.get("sni_hostname")
+        return httpx.Response(200, text="secure")
+
+    resolver = _resolver({"secure.example": [PUBLIC]})
+    out = ssrf.fetch_validated(
+        "https://secure.example/path?a=1&b=2", resolver=resolver,
+        transport=httpx.MockTransport(handler))
+    assert out["final_url"] == "https://secure.example/path?a=1&b=2"
+    assert seen["scheme"] == "https"
+    assert seen["url"] == f"https://{PUBLIC}/path?a=1&b=2"
+    assert seen["host"] == "secure.example"  # default 443 omitted
+    assert seen["sni"] == "secure.example"
+
+
+def test_ipv6_resolution_brackets_pinned_url_and_keeps_host_header():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["host"] = request.headers.get("host")
+        seen["sni"] = request.extensions.get("sni_hostname")
+        return httpx.Response(200, text="v6")
+
+    resolver = _resolver({"v6.example": [PUBLIC_V6]})
+    out = ssrf.fetch_validated(
+        "http://v6.example/x", resolver=resolver,
+        transport=httpx.MockTransport(handler))
+    assert out["final_url"] == "http://v6.example/x"
+    assert seen["url"] == f"http://[{PUBLIC_V6}]/x"
+    assert seen["host"] == "v6.example"
+    assert seen["sni"] == "v6.example"
+
+
+def test_ipv6_literal_target_bracketed_and_no_resolver_call():
+    seen = {}
+
+    def resolver(host):
+        raise AssertionError("IP literals must not trigger DNS resolution")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["host"] = request.headers.get("host")
+        return httpx.Response(200, text="v6lit")
+
+    out = ssrf.fetch_validated(
+        f"http://[{PUBLIC_V6}]/a?b=1", resolver=resolver,
+        transport=httpx.MockTransport(handler))
+    assert out["final_url"] == f"http://[{PUBLIC_V6}]/a?b=1"
+    assert seen["url"] == f"http://[{PUBLIC_V6}]/a?b=1"
+    assert seen["host"] == f"[{PUBLIC_V6}]"
+
+
+def test_redirect_across_public_hosts_pins_each_hop_and_updates_host():
+    OTHER = "8.8.8.8"
+    calls = {"a.example": 0, "b.example": 0}
+
+    def resolver(host):
+        calls[host] = calls.get(host, 0) + 1
+        return [PUBLIC] if host == "a.example" else [OTHER]
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("host"),
+                     request.extensions.get("sni_hostname")))
+        if request.headers.get("host") == "a.example" and request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "http://b.example/next"})
+        return httpx.Response(200, text="done")
+
+    out = ssrf.fetch_validated(
+        "http://a.example/start", resolver=resolver,
+        transport=httpx.MockTransport(handler))
+    assert out["status_code"] == 200
+    assert out["final_url"] == "http://b.example/next"
+    assert seen == [
+        (f"http://{PUBLIC}/start", "a.example", "a.example"),
+        (f"http://{OTHER}/next", "b.example", "b.example"),
+    ]
+    assert calls == {"a.example": 1, "b.example": 1}
+
+
+def test_resolver_called_again_on_same_host_redirect():
+    calls = []
+
+    def resolver(host):
+        calls.append(host)
+        return [PUBLIC]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/one":
+            return httpx.Response(302, headers={"Location": "/two"})
+        return httpx.Response(200, text="two")
+
+    out = ssrf.fetch_validated(
+        "http://same.example/one", resolver=resolver,
+        transport=httpx.MockTransport(handler))
+    assert out["final_url"] == "http://same.example/two"
+    assert calls == ["same.example", "same.example"]

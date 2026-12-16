@@ -50,8 +50,8 @@ Most of these keys can also be changed live from the dashboard Control Center (`
 - `routes.py` — core `/api/v1` workspace endpoints (auth, workspaces, investigations, collect, sources, egress, search, entities/merge, graph, evidence, copilot, monitoring, investigation report export, audit).
 - `control.py` — Control Center/admin endpoints, MFA, OIDC, persisted reports, evidence upload/delete, jobs + SSE, sessions, password reset, email verification, SCIM-lite, workspace deletion, index rebuild, cookie exchange.
 - `collectors.py` — 30-source registry (`SOURCE_REGISTRY`), extractors, robots.txt, SSRF-aware/proxied HTTP, Tor-only `.onion`, host probing, monitoring core, egress probe.
-- `security.py`, `ssrf.py`, `llm.py`, `agents.py`, `evals.py`, `bench.py`, `worker.py`, `adminops.py`, `models.py`, `db.py`, `config.py`, `schemas.py`.
-- `alembic/` — migration environment and revisions `0001_initial`, `0002_enterprise`.
+- `security.py`, `ssrf.py`, `outbound.py`, `rls.py`, `llm.py`, `agents.py`, `evals.py`, `bench.py`, `worker.py`, `adminops.py`, `models.py`, `db.py`, `config.py`, `schemas.py`.
+- `alembic/` — migration environment and revisions `0001_initial`, `0002_enterprise`, `0003_job_leases`, `0004_rls`.
 
 ## IP concealment & egress
 
@@ -80,7 +80,7 @@ cd apps/api
 # single file (fast): pytest tests/test_control.py -q
 ```
 
-Latest full run: **168 passed, 0 failed** (Python 3.12, throwaway SQLite DB; ~7 minutes due to PBKDF2 cost). Tests use a throwaway SQLite DB; collectors are stubbed only for offline unit paths; SSRF/TLS/robots tests inject resolvers or httpx transports; OIDC uses mocked IdP transport. No mocked result is presented as a live result.
+Latest full run: **226 passed, 1 skipped** (Python 3.12, throwaway SQLite DB; ~10 minutes due to PBKDF2 cost; the skipped test is the optional PostgreSQL RLS test when no PG test DB is provided — PostgreSQL RLS was verified separately on PostgreSQL 16 via `scripts/pg_rls_verify.py`). Tests use a throwaway SQLite DB; collectors are stubbed only for offline unit paths; SSRF/TLS/robots tests inject resolvers or httpx transports; OIDC uses mocked IdP transport. No mocked result is presented as a live result. Bandit SAST (`requirements-dev.txt`, `python -m bandit -q -r app -x __pycache__ -ll`) exits 0 with 0 Medium/High findings.
 
 Real-network smoke (starts own uvicorn on a free port with a temp DB; prints JSON; exits non-zero on failure):
 
@@ -92,25 +92,26 @@ Other QA scripts (not part of the app): `scripts/seed_demo.py` (fictional demo d
 
 ## Security notes
 
-- **SSRF** (`ssrf.py`): http(s) only; no userinfo; host resolved and every A/AAAA must be public (private/loopback/link-local/reserved/multicast/unspecified, `0.0.0.0`, cloud metadata `169.254.169.254`, `metadata.google.internal`, `*.localhost` blocked); manual redirects (max 3) re-validated per hop; 10s timeout; 2MB body cap.
+- **SSRF** (`ssrf.py`): http(s) only; no userinfo; invalid ports rejected; host resolved and every A/AAAA must be public (private/loopback/link-local/reserved/multicast/unspecified, `0.0.0.0`, cloud metadata `169.254.169.254`, `metadata.google.internal`, `*.localhost` blocked); manual redirects (max 3) re-validated per hop; 10s timeout; 2MB body cap. Direct connections are **pinned to the validated IP literal** with the original `Host` header and TLS SNI/certificate hostname verification (`sni_hostname`), closing the DNS-rebinding TOCTOU; fresh client per hop. With `TRACE_PROXY_URL`, the trusted proxy resolves the hostname remotely after local validation (proxy must be operator-trusted).
+- **Outbound limiter / active scope:** `outbound.py` applies a per-host token bucket (`OUTBOUND_PER_HOST_PER_MIN` default 30, `OUTBOUND_BURST` default 5) plus robots `Crawl-delay` (cap 60s) to HTTP fetches. `host_probe` and `subdomain_enum` are **denied by default** unless `TRACE_ACTIVE_SCOPE` authorizes the target (domains, `*.domain`, CIDRs, IPs, or `*` opt-in).
 - **TLS collector:** validates host via SSRF resolver (all addresses public) before connecting to a validated IP with SNI = hostname and full certificate/hostname verification; no unverified retry.
 - **robots.txt:** fetched (SSRF-validated) and enforced before page fetch (2xx rules incl. `Disallow: /`, named groups, `*`/`$`; 4xx allowed; 5xx/network/blocked robots → conservative block; status `blocked`, no body fetched/stored).
-- **Auth/RBAC:** PBKDF2-HMAC-SHA256 (260k iterations, min 10-char password on register/reset); opaque tokens stored SHA-256-hashed with `SESSION_TTL_HOURS` expiry; HttpOnly `trace_token` cookie (`SameSite=lax`, `Secure` on HTTPS) with bearer fallback; login throttling; TOTP MFA + single-use recovery codes; OIDC SSO; SCIM-lite behind `SCIM_TOKEN`; workspace membership checks (non-member 404, insufficient role 403); roles viewer/analyst/admin/owner; platform admin = user role owner/admin; security headers; per-IP rate limit; `/docs` disable switch; tamper-evident audit chain (`GET /api/v1/audit` reports `chain_valid`).
+- **Auth/RBAC/tenancy:** PBKDF2-HMAC-SHA256 (260k iterations, min 10-char password on register/reset); opaque tokens stored SHA-256-hashed with `SESSION_TTL_HOURS` expiry; HttpOnly `trace_token` cookie (`SameSite=lax`, `Secure` on HTTPS) with bearer fallback; login throttling; TOTP MFA + single-use recovery codes; OIDC SSO; SCIM-lite behind `SCIM_TOKEN`; workspace membership checks (non-member 404, insufficient role 403); roles viewer/analyst/admin/owner; platform admin = user role owner/admin; security headers; per-IP rate limit (`0` disables); `/docs` disable switch; raw reset/verify links only `testclient` or loopback with `TRACE_DEV_AUTH_LINKS=1`; serialized tamper-evident audit chain (`GET /api/v1/audit` reports `chain_valid`); PostgreSQL RLS (`0004_rls`) on 19 tenant tables (request sessions deny-all until auth narrows to memberships; SQLite application-enforced only); first-user owner bootstrap serialized; workspace export/erasure complete; CSV formula neutralization.
 - **Secrets:** dashboard secrets encrypted with Fernet (`enc:v1:`); settings API masks them (`*_CONFIGURED`).
 - **Uploads:** 10MB cap, extension allowlist + signature sniffing, PDF parsed via pypdf in a timeout-bounded subprocess, MZ/ELF rejected, stored as hashed evidence.
 - **Reports:** investigation export `GET /api/v1/reports/{id}/export?format=json|csv|html|pdf` (reportlab PDF); persisted reports `/api/v1/reports` (`json|pdf` export).
 
 ## Known limitations
 
-- **TOCTOU (DNS rebinding):** `web_fetch` validates DNS then httpx resolves again on connect; the TLS collector connects to the validated IP directly. Acceptable for analyst-driven OSINT; pin IPs in transport if hardening further.
-- No per-host outbound rate limiter (robots enforcement only); no crawl-delay support.
+- **Proxy-mode SSRF residual:** direct `web_fetch` is IP-pinned, but with `TRACE_PROXY_URL` the trusted proxy resolves hostnames remotely (local validation still runs per hop).
+- Outbound limiter is in-process and HTTP-only (not TLS/DNS/third-party APIs); SQLite has no RLS; CSP uses `'unsafe-inline'` for Next.js; see `../../docs/SECURITY.md` for all residual risks.
 - Shared IPs/certificates never imply ownership; relationships are evidence-backed observations.
 - Email targets: syntax + domain DNS only; mailbox existence is not verified.
 - CVE targets: CISA KEV always; NVD only when `NVD_API_KEY` is set, otherwise reported unavailable.
 - crt.sh can transiently fail; reported as `failed` for that source only.
 - Search covers only collected workspace data.
 - Monitoring: first run establishes baseline; alerts deduped by `sha256(workspace|target|change_type|new_value)`.
-- `hibp_breach` / `virustotal` require BYO keys; otherwise report unavailable. `host_probe` is active — disable with `TRACE_HOST_PROBE=0` if out of scope.
+- `hibp_breach` / `virustotal` require BYO keys; otherwise report unavailable. `host_probe` is active and denied unless `TRACE_ACTIVE_SCOPE` authorizes the target; also disable with `TRACE_HOST_PROBE=0` if out of scope.
 - No autonomous multi-step agents; deterministic agents only.
 
 See [`../../docs/API_REFERENCE.md`](../../docs/API_REFERENCE.md), [`../../docs/SOURCE_COLLECTION_POLICY.md`](../../docs/SOURCE_COLLECTION_POLICY.md), [`../../docs/AI_SYSTEM_DESIGN.md`](../../docs/AI_SYSTEM_DESIGN.md), and [`../../STATUS.md`](../../STATUS.md).

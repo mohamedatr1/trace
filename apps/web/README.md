@@ -16,6 +16,7 @@ npm install
 npm run dev        # http://localhost:3000
 npm run build      # production build (Next 15 standalone output)
 npm run typecheck  # tsc --noEmit
+npm test           # Vitest unit/component tests (vitest run)
 npm run start      # serve production build
 ```
 
@@ -65,9 +66,14 @@ All graph interactions run client-side over the loaded graph (server-capped at `
 - **Confidence:** values > 1 are treated as percentages (e.g., `87` → 87%); the low-confidence dashed-edge threshold is 50%.
 - **Entity detail:** `/entities/{id}` may return `relationships`/`evidence`; the panel merges with graph-derived relationships.
 
+## Security headers / CSP
+
+`next.config.mjs` sets `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and `Permissions-Policy` on all routes. The production CSP is `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' <NEXT_PUBLIC_API_URL origin if set>; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'`. Development-only relaxations (`'unsafe-eval'`, `ws:`/`wss:`) are gated on `NODE_ENV=development`. The generated Caddy/nginx templates from the Control Center add the same headers at the proxy.
+
 ## Verification
 
+- `npm test` — Vitest unit/component suite: **3 files, 77 tests passed** (`lib/utils.test.ts`, `lib/api.test.ts`, `components/ui.test.tsx`); exit 0.
 - `npm run typecheck` — exit 0.
-- `npm run build` — exit 0 (Next 15.5.29, routes `/`, `/_not-found`, `/icon.svg`, 148 kB first load).
+- `npm run build` — exit 0 (Next 15.5.29, routes `/`, `/_not-found`, `/icon.svg`, 172 kB first load).
 - Browser QA: `apps/api/scripts/probe_visual.py` and `probe_admin.py` (Playwright + Brave, QA-only dependency in the backend venv) verified every view, Simple/Expert mode, graph/geospatial map/pulses, communities, copilot auto-research, Control Center (admin pass + analyst denial), 0 page errors, 0 horizontal overflow at 1440×900 and 768×1024.
-- No unit test runner is configured; see [`../../docs/TESTING_STRATEGY.md`](../../docs/TESTING_STRATEGY.md).
+- See [`../../docs/TESTING_STRATEGY.md`](../../docs/TESTING_STRATEGY.md) for the full test strategy.

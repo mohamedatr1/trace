@@ -28,14 +28,14 @@ target ──► classify target type ──► collector registry (30 sources, 
 
 ## Runtime Shape
 
-- **API + worker** (`apps/api`): FastAPI app with HttpOnly cookie sessions (bearer fallback), RBAC, PBKDF2 passwords, TOTP MFA, OIDC SSO, SCIM-lite, per-IP rate limiting, security headers, optional `/docs` disable; Alembic migrations (`0001_initial`, `0002_enterprise`) auto-applied at startup; in-process scheduler started from the lifespan when `WORKER_INTERVAL_MINUTES > 0`.
+- **API + worker** (`apps/api`): FastAPI app with HttpOnly cookie sessions (bearer fallback), RBAC, PBKDF2 passwords, TOTP MFA, OIDC SSO, SCIM-lite, per-IP rate limiting, security headers, CSP at Next/proxy layer, optional `/docs` disable; Alembic migrations (`0001_initial`, `0002_enterprise`, `0003_job_leases`, `0004_rls`) auto-applied at startup; in-process scheduler with lease-based durable jobs started from the lifespan when `WORKER_INTERVAL_MINUTES > 0`.
 - **Web** (`apps/web`): Next.js App Router, React 19, Tailwind v4, custom SVG + d3-force graph, 13 views, Simple/Expert modes, Control Center.
 - **Data** (`apps/api/app/models.py`): 24 tables — users, sessions, auth token requests, login attempts, app settings, workspaces/members, investigations, collection runs, evidence, entities, relationships, search terms, watches/observations/alerts, reports/report versions, audit events, jobs, model usage, eval runs, benchmark runs, agent runs. Existing databases auto-upgrade to the Alembic head.
 - **Deployment:** native processes only (Python 3.12 venv + uvicorn, Node 22 + Next standalone, native PostgreSQL 16 or SQLite, optional local Tor sidecar). See [`DEPLOYMENT.md`](DEPLOYMENT.md).
 
 ## Key Design Decisions
 
-- Workspace-scoped tenant isolation is enforced in application code (no PostgreSQL RLS); non-members receive 404, insufficient roles 403.
+- Workspace-scoped tenant isolation is enforced in application code on every route (non-members 404, insufficient roles 403) and, on PostgreSQL, by Row-Level Security (`0004_rls`, 19 tenant tables, transaction-local `trace.workspace_ids` scope; request sessions default deny-all and auth narrows to memberships). SQLite relies on application filters only.
 - Outbound collection is SSRF-guarded (all resolved addresses must be public, per-hop redirect validation) and robots.txt-enforced; relationships record observed links, never ownership proof.
 - Clearnet egress is direct unless `TRACE_PROXY_URL` is set; `.onion` collection is Tor-only with no direct fallback; `host_probe` tunnels through the concealment proxy when configured (fail-closed).
 - Graph rendering uses custom SVG/d3-force instead of a heavy graph library (ADR 0002); API latency is measured by the dashboard benchmark runner, with no dedicated large-graph rendering benchmark.

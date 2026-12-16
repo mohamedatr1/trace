@@ -76,7 +76,8 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def rate_limit(request: Request, call_next):
         if request.url.path.startswith("/api/v1/"):
-            limit = int(get_settings().rate_limit_per_min or 600)
+            raw_limit = get_settings().rate_limit_per_min
+            limit = 600 if raw_limit is None else int(raw_limit)
             if limit > 0:
                 now = _time.time()
                 key = request.client.host if request.client else "unknown"
@@ -87,8 +88,18 @@ def create_app() -> FastAPI:
                     return JSONResponse(
                         status_code=429,
                         content={"detail": "Rate limit exceeded; slow down and retry shortly",
-                                 "code": "rate_limited"})
+                                 "code": "rate_limited"},
+                        headers={
+                            "X-Content-Type-Options": "nosniff",
+                            "X-Frame-Options": "DENY",
+                            "Referrer-Policy": "no-referrer",
+                            "Cache-Control": "no-store",
+                        })
                 dq.append(now)
+                # Bound per-IP bucket memory (evict the oldest entries).
+                if len(_buckets) > 10000:
+                    for old_key in list(_buckets.keys())[:1000]:
+                        _buckets.pop(old_key, None)
         return await call_next(request)
 
     # Consistent structured errors: {detail, code}

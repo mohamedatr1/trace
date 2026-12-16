@@ -4,8 +4,10 @@ Optionally loads apps/api/.env.local (gitignored) for local secrets.
 Real environment variables always take precedence over .env.local values.
 Secrets (LLM keys, NVD key) are server-side only and never exposed via the API.
 """
+import ipaddress
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 def _load_dotenv_local():
@@ -73,6 +75,9 @@ OVERRIDABLE = {
     "OIDC_CLIENT_ID": "oidc_client_id",
     "OIDC_CLIENT_SECRET": "oidc_client_secret",
     "FRONTEND_ORIGIN": "frontend_origin",
+    "OUTBOUND_PER_HOST_PER_MIN": "outbound_per_host_per_min",
+    "OUTBOUND_BURST": "outbound_burst",
+    "TRACE_ACTIVE_SCOPE": "active_scope",
 }
 
 
@@ -168,6 +173,15 @@ class Settings:
         self.oidc_client_secret = os.getenv("OIDC_CLIENT_SECRET", "").strip()
         self.frontend_origin = os.getenv(
             "FRONTEND_ORIGIN", "http://localhost:3000").strip().rstrip("/")
+        # Outbound politeness: per-host token bucket (0 disables the bucket)
+        # and burst allowance; per-host Crawl-delay is learned from robots.txt.
+        self.outbound_per_host_per_min = _int_env("OUTBOUND_PER_HOST_PER_MIN", 30)
+        self.outbound_burst = _int_env("OUTBOUND_BURST", 5)
+        # Active-probing authorization allowlist: comma-separated domains
+        # (example.com authorizes apex + subdomains), wildcard subdomains
+        # (*.example.com), CIDRs (203.0.113.0/24), or "*" for all public
+        # targets. Empty/unset denies active sources by default.
+        self.active_scope = os.getenv("TRACE_ACTIVE_SCOPE", "").strip()
         # Dashboard runtime overrides (DB-backed) win over env/file values.
         for _key, _attr in OVERRIDABLE.items():
             if _key not in _RUNTIME_OVERRIDES:
@@ -177,7 +191,8 @@ class Settings:
                 _val = str(_val).strip().lower() in ("1", "true", "yes")
             elif _attr in ("session_ttl_hours", "login_max_failed",
                            "login_window_minutes", "worker_interval_minutes",
-                           "rate_limit_per_min", "retention_days", "smtp_port"):
+                           "rate_limit_per_min", "retention_days", "smtp_port",
+                           "outbound_per_host_per_min", "outbound_burst"):
                 try:
                     _val = int(_val)
                 except (TypeError, ValueError):
@@ -214,3 +229,101 @@ PROVIDER_DEFAULTS = {
 
 def get_settings() -> Settings:
     return Settings()
+
+
+# ----------------------- Active probing scope allowlist -----------------------
+# TRACE_ACTIVE_SCOPE entries (comma-separated, case-insensitive):
+#   example.com      -> authorizes example.com and *.example.com
+#   *.example.com    -> authorizes subdomains only (not the apex)
+#   203.0.113.0/24   -> authorizes IPs in the CIDR (IPv4 or IPv6)
+#   203.0.113.7      -> authorizes that single IP
+#   *                -> authorizes every public target
+# Empty/unset denies active sources (secure default).
+
+def _norm_scope_host(value) -> str:
+    return str(value or "").strip().lower().rstrip(".")
+
+
+def _scope_entries(scope=None):
+    if scope is None:
+        try:
+            scope = get_settings().active_scope
+        except Exception:
+            scope = os.getenv("TRACE_ACTIVE_SCOPE", "")
+    return [e.strip().lower() for e in str(scope or "").split(",") if e.strip()]
+
+
+def active_scope_configured(scope=None) -> bool:
+    return bool(_scope_entries(scope))
+
+
+def scope_allows_domain(domain, scope=None) -> bool:
+    target = _norm_scope_host(domain)
+    if not target or target.startswith("["):
+        return False
+    for entry in _scope_entries(scope):
+        if entry == "*":
+            return True
+        if "/" in entry:
+            continue
+        if entry.startswith("*."):
+            base = entry[2:].rstrip(".")
+            if base and target != base and target.endswith("." + base):
+                return True
+        else:
+            base = entry.rstrip(".")
+            if base and (target == base or target.endswith("." + base)):
+                return True
+    return False
+
+
+def scope_allows_ip(ip_str, scope=None) -> bool:
+    raw = _norm_scope_host(ip_str)
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if not raw:
+        return False
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    for entry in _scope_entries(scope):
+        if entry == "*":
+            return True
+        try:
+            if "/" in entry:
+                net = ipaddress.ip_network(entry, strict=False)
+                if ip.version == net.version and ip in net:
+                    return True
+            else:
+                if ipaddress.ip_address(entry) == ip:
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
+def active_scope_allows(target, scope=None) -> bool:
+    """True if `target` (domain or IP literal, optionally a URL/host:port)
+    is authorized by the configured active-probing scope."""
+    raw = str(target or "").strip()
+    if not raw:
+        return False
+    if "://" in raw:
+        try:
+            raw = urlparse(raw).hostname or ""
+        except Exception:
+            return False
+    raw = raw.strip()
+    if raw.startswith("[") and "]" in raw:
+        raw = raw[1:raw.index("]")]
+    elif raw.count(":") == 1 and raw.rsplit(":", 1)[1].isdigit():
+        raw = raw.rsplit(":", 1)[0]
+    raw = _norm_scope_host(raw)
+    if not raw:
+        return False
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return scope_allows_domain(raw, scope=scope)
+    return scope_allows_ip(str(ip), scope=scope)

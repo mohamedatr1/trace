@@ -50,7 +50,8 @@ Optional external services: an OpenAI-compatible LLM provider (server-side only)
 | `control.py` | Extended API under `/api/v1` (admin settings/worker/Tor/migrate/preflight/configs/drill/backup/usage/index/eval/benchmark/agents/retention/workspace-export, MFA, OIDC, persisted reports, evidence upload/delete, jobs, sessions, password reset, email verification, SCIM-lite, workspace delete, cookie exchange) |
 | `evals.py` | Deterministic AI eval harness (5 cases), persisted `EvalRun` |
 | `bench.py` | In-process benchmark runner (latency distributions, concurrent search, report generation), persisted `BenchmarkRun` |
-| `alembic/` | Migration environment + revisions `0001_initial`, `0002_enterprise` |
+| `alembic/` | Migration environment + revisions `0001_initial`, `0002_enterprise`, `0003_job_leases`, `0004_rls` |
+| `rls.py` / `outbound.py` | PostgreSQL Row-Level Security helpers (scope GUC, policies, enable/disable) and per-host outbound token bucket / crawl-delay limiter |
 
 The frontend (`apps/web`) is a single client-side workstation shell (`components/Workstation.tsx`) with view components (`Views.tsx`, `GraphView.tsx`, `EntityPanel.tsx`, `TimelinePanel.tsx`) and a thin fetch client (`lib/api.ts`). It talks only to `NEXT_PUBLIC_API_URL`.
 
@@ -69,21 +70,22 @@ The frontend (`apps/web`) is a single client-side workstation shell (`components
 - Workspace is the tenant boundary; nearly every domain table carries `workspace_id`.
 - Role hierarchy: `viewer < analyst < admin < owner` enforced per endpoint via `require_member` (404 for non-members, 403 for insufficient role).
 - Platform administration (Control Center endpoints) requires the user's `role` to be `owner` or `admin`; workspace deletion is owner-only.
-- Isolation is application-enforced; no PostgreSQL row-level security is configured. See [`SECURITY.md`](SECURITY.md) and [`THREAT_MODEL.md`](THREAT_MODEL.md).
+- Isolation is enforced by application filters on every route **and**, on PostgreSQL, by Row-Level Security (`0004_rls`, 19 tenant tables, `ENABLE` + `FORCE`, transaction-local `trace.workspace_ids` scope; request sessions start deny-all and auth narrows to memberships). SQLite relies on application filters + cross-tenant tests. See [`SECURITY.md`](SECURITY.md) and [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 ## Background Processing
 
-- **Queue:** `jobs` table (`kind` = `collect` | `monitor`, payload, status queued/running/succeeded/failed/cancelled, result/error, timestamps). `worker.claim_next_job` performs an atomic conditional update so multiple processes/restarts cannot double-run a job.
+- **Queue:** `jobs` table (`kind` = `collect` | `monitor`, payload, status queued/running/completed/failed/cancelled, result/error, timestamps, `worker_id`, `heartbeat_at`, `lease_expires_at`, `attempts`, `max_attempts`). Claim is an atomic conditional update assigning a unique `worker_id` and lease; a heartbeat thread renews the lease while the job runs; stale leases from crashed/killed workers are reclaimed (requeue up to `max_attempts`, then fail) with the lease re-checked inside the conditional UPDATE. Collect retries clean prior partial local evidence/search terms/runs by `job_id`.
 - **Scheduler:** started by the API lifespan when `WORKER_INTERVAL_MINUTES > 0` (default 60; `0` disables). It also runs scheduled monitoring, retention (`RETENTION_DAYS`) and backups (`BACKUP_ENABLED`). Dashboard start/stop/run-now controls the same singleton.
 - **Real-time progress:** `GET /api/v1/jobs/{id}/stream` is an SSE endpoint polling job status every ~0.7 s until the job reaches a terminal state.
 - **No external broker:** no Redis or Celery dependency.
 
 ## Outbound Network and Concealment
 
-- All clearnet HTTP collectors use a shared `httpx` client routed via `TRACE_PROXY_URL` when set; DNS uses Cloudflare DoH through the same proxy-aware client when `TRACE_USE_DOH` is enabled (recommended with a proxy).
+- All clearnet HTTP collectors route through `ssrf.fetch_validated`: direct connections are pinned to the validated public IP literal with the original `Host` header and TLS SNI/certificate hostname verification; manual redirects are revalidated per hop; proxied requests (`TRACE_PROXY_URL`) validate locally per hop and the trusted proxy resolves the hostname remotely. DNS uses Cloudflare DoH through the proxy-aware client when `TRACE_USE_DOH` is enabled (recommended with a proxy).
+- Per-host outbound token bucket (`outbound.py`, `OUTBOUND_PER_HOST_PER_MIN`/`OUTBOUND_BURST`) and robots.txt `Crawl-delay` pace HTTP fetches through `fetch_validated`.
 - `tls` validates resolved addresses via SSRF and connects directly to a validated IP with SNI and certificate verification (it does not traverse an HTTP proxy).
 - `darkweb_tor` uses `TRACE_TOR_SOCKS_URL` (`socks5h://127.0.0.1:9050` default) exclusively, with no direct fallback; text content types only, 1 MB cap, `.onion`→`.onion` redirects only.
-- `host_probe` performs bounded TCP probes (16 common ports, public IPs only); when a proxy is configured it tunnels SOCKS5/HTTP-CONNECT through it and fails closed if the tunnel is unreachable.
+- `host_probe` performs bounded TCP probes (16 common ports, public IPs only) and `subdomain_enum` performs DNS brute-force/AXFR; **both active sources are denied unless `TRACE_ACTIVE_SCOPE` authorizes the target**. `host_probe` tunnels SOCKS5/HTTP-CONNECT through the proxy when configured and fails closed if the tunnel is unreachable.
 - `GET /api/v1/egress` reports direct, proxy and Tor exit IPs honestly; the UI displays them.
 
 ## Deployment Shape
@@ -92,7 +94,7 @@ Native processes only (Python 3.12 venv + uvicorn, Node 22 + Next.js standalone/
 
 ## Known Limits
 
-- No clean-host production install drill, no PostgreSQL restore drill, no sustained-load soak; benchmark numbers are in-process latency on the demo dataset ([`PERFORMANCE_REPORT.md`](PERFORMANCE_REPORT.md)).
-- DNS-rebinding TOCTOU remains for `web_fetch`; no per-host outbound rate limiter; audit chain ordering under concurrency is not serialized.
-- Frontend has no unit test runner; Playwright browser probes are the E2E checks.
+- PostgreSQL backup/restore drill, 3-minute PostgreSQL soak and a clean-host-style fresh-directory production install were executed on this host (see [`../STATUS.md`](../STATUS.md)); no independent external penetration test, multi-hour soak, or separate-machine service-manager/TLS-proxy execution has been done.
+- SQLite has no RLS; proxy mode cannot pin the validated IP (trusted proxy resolves remotely); the outbound limiter is in-process and HTTP-only; CSP uses `'unsafe-inline'` for Next.js compatibility.
 - Autonomous multi-step agents are planned; current agents are deterministic.
+- Frontend has Vitest unit tests (77) plus Playwright browser probes for E2E; see [`TESTING_STRATEGY.md`](TESTING_STRATEGY.md).

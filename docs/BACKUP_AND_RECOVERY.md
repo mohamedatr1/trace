@@ -1,7 +1,7 @@
 # TRACE Backup and Recovery
 
 **Last updated:** 2026-12-16
-**Verified?** **Partially.** The SQLite backup drill (`apps/api/scripts/backup_drill.py`) was executed successfully (copy, open, table/count verification), and the dashboard backup endpoint (`POST /api/v1/admin/backup/run`) ran during browser admin QA. The **PostgreSQL restore drill has not been executed** (no PostgreSQL on the dev host); follow the procedure below and validate on your deployment host before relying on it.
+**Verified?** **Yes, both SQLite and PostgreSQL drills were executed on this host (2026-12-16).** The SQLite backup drill (`apps/api/scripts/backup_drill.py`) passed and the dashboard backup endpoint ran during admin QA. The PostgreSQL drill (`apps/api/scripts/pg_restore_drill.py`) ran against PostgreSQL 16 at `127.0.0.1:55432`: `alembic upgrade head` → `0004_rls` (25 tables, RLS enabled+forced on 19, 19 policies), seeded realistic data (2 users, 3 workspaces, investigation, 2 evidence rows, entities/relationships, watch/alert, report v2, jobs, model_usage, 14 audit events with valid chains), real `adminops.run_backup()` (`pg_dump -Fc`, 88,813 bytes, 6.8 s), dropped the source DB, restored with `pg_restore --no-owner --no-privileges --exit-on-error` (2.4 s, exit 0), verified every table's row counts matched, `alembic_version = 0004_rls`, 19 RLS policies enabled+forced, both audit chains valid, and a fresh app process booted against the restored DB with `/health` 200 and `ensure_stamped` a no-op (3.7 s). Total drill time ~101 s, exit 0. See [`../STATUS.md`](../STATUS.md) Evidence Log for the recorded run.
 
 ## What Must Be Backed Up
 
@@ -47,21 +47,31 @@ pg_dump -U trace -h 127.0.0.1 -d trace > trace-$(date +%Y%m%d-%H%M).sql
 
 Also back up the secret key separately (see above). The app's dashboard/scheduled backup shells out to `pg_dump -Fc` when PostgreSQL is configured (requires `pg_dump` on PATH; artifacts land in `apps/api/backups/trace-*.dump`, newest 14 kept), so you can use it directly or schedule your own `pg_dump` via cron/Task Scheduler and rotate/offsite the artifacts.
 
-## Restore Drill: PostgreSQL (procedure — NOT yet executed)
+## Restore Drill: PostgreSQL (verified procedure + executed drill)
+
+Run the reproducible drill script from the repository root with the API venv Python and `pg_dump`/`pg_restore` available (set `PG_BIN` or `PATH` to the PostgreSQL `bin` directory; override connection defaults with `PGHOST`/`PGPORT`/`PGUSER` if not using `127.0.0.1:55432` / `postgres`):
+
+```powershell
+apps\api\.venv\Scripts\python.exe apps\api\scripts\pg_restore_drill.py
+```
+
+The script creates throwaway databases (`trace_drill_src` → `trace_drill_restore`), runs the real Alembic migrations and `adminops.run_backup()`, restores with `pg_restore`, verifies row counts/RLS/audit chains/app boot, prints `PG_RESTORE_DRILL_RESULT=<json>` and exits 0 on success. It removes the drill dump and temporary files and drops both drill databases; existing backup files are preserved (restored if pruning occurred).
+
+Manual procedure:
 
 1. Stop the API process so no scheduler/writer is active.
 2. Create a fresh database owned by the app role: `createdb -U postgres -O trace trace_restore` (or drop/recreate `trace` during a maintenance window).
 3. Restore:
    - Custom format: `pg_restore -U trace -h 127.0.0.1 -d trace_restore --no-owner --role=trace trace-YYYYMMDD-HHMM.dump`
    - Plain SQL: `psql -U trace -h 127.0.0.1 -d trace_restore -f trace-YYYYMMDD-HHMM.sql`
-4. Point `DATABASE_URL` at the restored database and start the API. Startup checks Alembic revision and upgrades to head if needed; the Control Center shows migration status.
+4. Point `DATABASE_URL` at the restored database and start the API. Startup checks Alembic revision and upgrades to head if needed (`0004_rls`); the Control Center shows migration status.
 5. Post-restore verification:
    - `GET /health` returns 200; login with an existing account (401-not-500 on wrong password).
    - `alembic_version` is at the expected head; `users`, `workspaces`, `evidence`, `entities` counts match the pre-backup expectations.
    - `GET /api/v1/audit?workspace_id=...` reports `chain_valid: true`.
    - Encrypted settings decrypt correctly (meaning the same secret key was restored) — check `GET /api/v1/admin/settings` shows `*_CONFIGURED`.
    - Run a copilot/extractive query and export a report.
-6. Record the drill date, backup file, duration, and any discrepancies in the run log. Until this has been executed on your host, treat PostgreSQL recovery as **unverified**.
+6. Record the drill date, backup file, duration, and any discrepancies in the run log (the 2026-12-16 drill is recorded in [`../STATUS.md`](../STATUS.md)).
 
 ## Backup Retention and Security
 
@@ -74,5 +84,5 @@ Also back up the secret key separately (see above). The app's dashboard/schedule
 | Metric | Target | Notes |
 |---|---|---|
 | RPO | _TBD by operator_ (e.g., 24 h with daily dumps + scheduled app backups) | Depends on backup frequency |
-| RTO | _TBD by operator_ | Measure during your first real restore drill |
-| Drill cadence | _TBD_ (recommended quarterly) | Record date, artifact, duration, result |
+| RTO | _TBD by operator_ | Drill measurements: backup 6.8 s, restore 2.4 s, verification+boot 6.2 s, total ~101 s for the seeded dataset on the local PostgreSQL 16 cluster; measure on your production host |
+| Drill cadence | _TBD_ (recommended quarterly) | Record date, artifact, duration, result; re-run `pg_restore_drill.py` after schema changes |

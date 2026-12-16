@@ -21,7 +21,7 @@ Adopt a **modular monolith**:
 
 1. **Backend:** one FastAPI application (`apps/api`) organized by modules within `app/` (`routes.py`, `control.py`, `collectors.py`, `llm.py`, `agents.py`, `worker.py`, `adminops.py`, `evals.py`, `bench.py`, `security.py`, `ssrf.py`, `models.py`, `db.py`, `config.py`). Both routers mount under `/api/v1`; the worker scheduler runs in-process inside the API lifespan.
 2. **Frontend:** one Next.js 15 App Router app (`apps/web`) rendered client-side, talking only to `NEXT_PUBLIC_API_URL` with cookie sessions (bearer fallback). The graph uses custom SVG + d3-force.
-3. **Database:** one relational database (SQLite for dev, native PostgreSQL 16 for production) accessed through SQLAlchemy 2 with portable types. Existing databases auto-upgrade via Alembic (`0001_initial`, `0002_enterprise`).
+3. **Database:** one relational database (SQLite for dev, native PostgreSQL 16 for production) accessed through SQLAlchemy 2 with portable types. Existing databases auto-upgrade via Alembic (`0001_initial`, `0002_enterprise`, `0003_job_leases`, `0004_rls`).
 4. **Job queue:** a durable DB-backed `jobs` table with atomic claims, processed by the in-process scheduler; SSE (`GET /api/v1/jobs/{id}/stream`) reports progress. No external message broker.
 5. **Deployment:** native processes only — uvicorn, Next standalone server (or dev server), native database, optional local Tor binary. Configuration is environment variables plus DB-backed runtime settings with Fernet-encrypted secrets.
 

@@ -7,6 +7,7 @@ from datetime import timedelta
 from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from . import rls
 from .config import get_settings
 from .db import get_db
 from .models import Session as SessionModel
@@ -89,6 +90,17 @@ def get_current_user(
     user = db.query(User).filter(User.id == row.user_id).first()
     if not user:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+    if rls.is_postgres(db):
+        # Resolve memberships under a temporary system scope, then narrow
+        # the request's transaction scope to exactly those workspaces.
+        rls.allow_all(db)
+        ws_ids = [
+            m.workspace_id
+            for m in db.query(WorkspaceMember)
+            .filter(WorkspaceMember.user_id == user.id)
+            .all()
+        ]
+        rls.set_scope(db, ws_ids)
     return user
 
 

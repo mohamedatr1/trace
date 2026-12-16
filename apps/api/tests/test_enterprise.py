@@ -259,7 +259,7 @@ def test_old_database_upgrades_in_place(tmp_path, monkeypatch):
 
     conn = sqlite3.connect(str(dbfile))
     ver = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert ver and ver[0] == "0002_enterprise"
+    assert ver and ver[0] == "0004_rls"
     cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
     assert "mfa_recovery_hashes" in cols and "email_verified" in cols
     row = conn.execute("SELECT email, email_verified FROM users WHERE id='u1'").fetchone()

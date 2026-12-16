@@ -52,7 +52,7 @@
 | GET | `/monitoring/watches` | workspace `viewer` | List watches (`workspace_id`). |
 | POST | `/monitoring/run` | workspace `analyst` | Run monitoring synchronously for the workspace; first run establishes baseline, changes produce deduped alerts. |
 | GET | `/monitoring/alerts` | workspace `viewer` | List alerts (`workspace_id`, limit). |
-| GET | `/reports/{investigation_id}/export` | workspace `viewer` | Export an investigation as `format=json|csv|html|pdf` (PDF via reportlab; HTML values escaped). If the id is a persisted report id, delegates to persisted-report export (`json`/`pdf`). |
+| GET | `/reports/{investigation_id}/export` | workspace `viewer` | Export an investigation as `format=json|csv|html|pdf` (PDF via reportlab; HTML values escaped; CSV cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` to neutralize spreadsheet formula injection). If the id is a persisted report id, delegates to persisted-report export (`json`/`pdf`). |
 | GET | `/audit` | workspace `viewer` | Audit events (`workspace_id`, limit) with `chain_valid` recomputed for the workspace. |
 
 ## Control Plane, Auth Extensions & Enterprise API (`control.py`)
@@ -80,7 +80,7 @@
 | POST | `/admin/benchmark/run` | Run the benchmark suite and persist a `BenchmarkRun`. |
 | GET | `/admin/benchmark/runs` | List benchmark runs (`workspace_id?`). |
 | POST | `/admin/retention/run` | Body `{workspace_id, days}` (days > 0; platform admin + workspace admin). Deletes old evidence and its index rows. |
-| GET | `/admin/workspace-export` | Full workspace JSON bundle (`workspace_id` query; entities, evidence, relationships). |
+| GET | `/admin/workspace-export` | Full workspace JSON bundle (`workspace_id` query): entities, evidence, relationships, investigations, collection_runs, watches, observations, alerts, reports (with nested versions), report_versions, jobs, agent_runs, eval_runs, benchmark_runs, model_usage, audit_events and search_terms. |
 | GET | `/admin/agents/runs` | Last 30 agent runs (`workspace_id?`). |
 | POST | `/admin/backup/run` | Run a database backup now. |
 | GET | `/admin/usage/summary` | Model usage/token/cost summary (`workspace_id?`). |
@@ -124,6 +124,8 @@
 | GET | `/jobs/{id}/stream` | workspace `viewer` | SSE stream of job status (polls every 0.7 s) until terminal state. |
 | POST | `/collect/async` | workspace `analyst` | 202 wrapper that creates a `collect` job (async collection). |
 
+**Job recovery:** running jobs carry a worker lease (`worker_id`, `heartbeat_at`, `lease_expires_at`, `attempts`/`max_attempts`). Crashed/killed workers stop heartbeating; the scheduler reclaims expired leases (and legacy running rows without a lease), requeues them while `attempts < max_attempts`, and marks them failed otherwise. Collect retries clean up prior partial local evidence/search terms/runs linked by `collection_runs.job_id` before re-running; remote sources are re-fetched.
+
 ### Sessions, recovery, SCIM, workspace lifecycle
 
 | Method | Path | Auth | Description |
@@ -144,7 +146,7 @@
 - No CRUD create/update endpoints for collector sources — the 30-source registry is code-defined; `/sources` is read-only.
 - No dark-web marketplace search or automated `.onion` crawling; `darkweb_tor` collects user-supplied `.onion` targets only, and Threat Intel offers an Ahmia link-out.
 - No generic user-management admin endpoints beyond SCIM-lite and admin password-reset links.
-- No per-host outbound rate-limit configuration endpoint (API rate limit and login throttle are configurable as settings).
+- Per-host outbound limiter settings (`OUTBOUND_PER_HOST_PER_MIN`, `OUTBOUND_BURST`) and `TRACE_ACTIVE_SCOPE` are configurable through runtime settings (`PUT /api/v1/admin/settings` for overridable keys) or environment variables; there is no dedicated per-host control endpoint. API rate limit and login throttle are configurable as settings.
 - No frontend-facing GraphQL or WebSocket API; job progress uses SSE polling.
 
 ## Roles Summary

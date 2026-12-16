@@ -38,7 +38,7 @@ Rendering is custom SVG + `d3-force` (React 19, Next 15) with no heavyweight gra
 - **Path finding:** BFS shortest path between two entities.
 - **Timeline:** playhead filters nodes by first-seen time.
 - **Search / selection:** in-graph search, entity and edge side panels with evidence and relationships, keyboard navigation (arrows, `+`/`-`, `Esc`), drag, pan, wheel zoom, double-click to highlight connections.
-- **Exports:** filtered graph export as JSON, CSV, and HTML (escaped HTML/CSV values; note CSV formula injection is not neutralized — see `SECURITY.md`).
+- **Exports:** filtered graph export as JSON, CSV, and HTML (escaped HTML/CSV values; CSV cells that could trigger spreadsheet formula injection are neutralized via the server-side `_csv_safe` rule when exported through the report API — see `SECURITY.md`).
 - **Collection overlay:** UI-triggered collections show animated request pulses on the map while requests are in flight.
 
 ## Performance & Limits

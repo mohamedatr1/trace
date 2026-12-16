@@ -514,8 +514,11 @@ def deployment_drill(backend_port: int = 8443) -> dict:
                 detail = f"server exited early (code {proc.returncode})"
                 break
             try:
+                # Loopback-only health probe against this drill's throwaway
+                # self-signed cert; no remote host or credential is involved.
                 r = _httpx.get(f"https://127.0.0.1:{backend_port}/health",
-                               verify=False, timeout=3)
+                               verify=False,  # nosec B501
+                               timeout=3)
                 if r.status_code == 200:
                     ok = True
                     detail = f"HTTPS /health {r.status_code} with self-signed cert on :{backend_port}"
@@ -548,7 +551,7 @@ After=network.target postgresql.service
 [Service]
 Type=simple
 WorkingDirectory={api_root}
-ExecStart={api_root}/.venv/bin/python -m uvicorn app.main:app --host {host} --port {backend_port}
+ExecStart={api_root}/.venv/bin/python -m uvicorn app.main:app --host {host} --port {backend_port} --proxy-headers --forwarded-allow-ips=127.0.0.1
 EnvironmentFile={api_root}/.env.local
 Restart=on-failure
 RestartSec=3
@@ -559,7 +562,7 @@ WantedBy=multi-user.target
     windows_ps1 = f"""# Install TRACE services on Windows via NSSM (https://nssm.cc).
 # Run from an elevated PowerShell. Adjust paths/ports to taste.
 $api = "{api_root}"
-nssm install trace-api "$api\\.venv\\Scripts\\python.exe" "-m uvicorn app.main:app --host {host} --port {backend_port}"
+nssm install trace-api "$api\\.venv\\Scripts\\python.exe" "-m uvicorn app.main:app --host {host} --port {backend_port} --proxy-headers --forwarded-allow-ips=127.0.0.1"
 nssm set trace-api AppDirectory $api
 nssm set trace-api Start SERVICE_AUTO_START
 nssm install trace-web "node" ".next\\standalone\\server.js"
@@ -568,7 +571,19 @@ nssm set trace-web AppEnvironmentExtra "PORT={web_port}" "HOSTNAME={host}"
 nssm set trace-web Start SERVICE_AUTO_START
 nssm start trace-api; nssm start trace-web
 """
+    csp = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        "font-src 'self' data:; connect-src 'self'; object-src 'none'; "
+        "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+    )
+    permissions_policy = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
     caddy = f"""trace.example.com {{
+    header Content-Security-Policy "{csp}"
+    header X-Content-Type-Options "nosniff"
+    header Referrer-Policy "no-referrer"
+    header X-Frame-Options "DENY"
+    header Permissions-Policy "{permissions_policy}"
     reverse_proxy /api/* {host}:{backend_port}
     reverse_proxy /health {host}:{backend_port}
     reverse_proxy {host}:{web_port}
@@ -578,6 +593,20 @@ nssm start trace-api; nssm start trace-web
     nginx = f"""server {{
     listen 443 ssl http2;
     server_name trace.example.com;
+
+    add_header Content-Security-Policy "{csp}" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Permissions-Policy "{permissions_policy}" always;
+
+    # Preserve the real client IP/scheme for rate limiting, audit and Secure
+    # cookies (uvicorn trusts 127.0.0.1 via --forwarded-allow-ips).
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
 
     location /api/ {{ proxy_pass http://{host}:{backend_port}; }}
     location = /health {{ proxy_pass http://{host}:{backend_port}; }}

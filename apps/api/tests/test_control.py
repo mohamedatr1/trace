@@ -84,12 +84,12 @@ def test_tor_start_stop_real(client, user_a):
 def test_migrate_status_and_run(client, user_a):
     r = client.get("/api/v1/admin/migrate/status", headers=user_a["headers"])
     assert r.status_code == 200, r.text
-    assert r.json()["head"] == "0002_enterprise"
+    assert r.json()["head"] == "0004_rls"
     assert "users" in r.json()["tables"]
     r = client.post("/api/v1/admin/migrate/run", headers=user_a["headers"])
     assert r.status_code == 200, r.text
     assert r.json()["upgraded"] is True
-    assert r.json()["current"] == "0002_enterprise"
+    assert r.json()["current"] == "0004_rls"
 
 
 # ------------------------------- MFA -------------------------------

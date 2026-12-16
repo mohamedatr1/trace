@@ -12,6 +12,8 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from . import outbound
+
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 3
 TIMEOUT_SECONDS = 10.0
@@ -138,11 +140,8 @@ def resolve_public_ips(host: str, resolver=None):
     return cleaned
 
 
-def validate_url(url: str, resolver=None):
-    """Validate url; return parsed result. Raises SSRFError on any block.
-
-    resolver: optional callable host -> list[str] of IPs (test injection).
-    """
+def _parse_validated_url(url: str, resolver=None):
+    """Parse url and resolve/validate its host once; returns (parsed, ips)."""
     if not url or not isinstance(url, str):
         raise SSRFError("URL is required")
     parsed = urlparse(url.strip())
@@ -153,8 +152,83 @@ def validate_url(url: str, resolver=None):
     host = parsed.hostname
     if not host:
         raise SSRFError("URL must have a host")
-    resolve_public_ips(host, resolver=resolver)
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise SSRFError("Invalid port in URL")
+    ips = resolve_public_ips(host, resolver=resolver)
+    return parsed, ips
+
+
+def validate_url(url: str, resolver=None):
+    """Validate url; return parsed result. Raises SSRFError on any block.
+
+    resolver: optional callable host -> list[str] of IPs (test injection).
+    """
+    parsed, _ips = _parse_validated_url(url, resolver=resolver)
     return parsed
+
+
+def _host_header(parsed) -> str:
+    """Original Host header value (hostname + non-default explicit port)."""
+    host = parsed.hostname or ""
+    display = f"[{host}]" if ":" in host else host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is not None and not (
+        (parsed.scheme == "http" and port == 80)
+        or (parsed.scheme == "https" and port == 443)
+    ):
+        display = f"{display}:{port}"
+    return display
+
+
+def _pinned_url(parsed, ip: str) -> str:
+    """Rewrite URL to connect to the validated IP literal instead of the
+    hostname (IPv6 bracketed), preserving scheme, port, path, params, query."""
+    ip_host = f"[{ip}]" if ":" in ip else ip
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{ip_host}:{port}" if port is not None else ip_host
+    path = parsed.path or "/"
+    if getattr(parsed, "params", ""):
+        path = f"{path};{parsed.params}"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{parsed.scheme}://{netloc}{path}{query}"
+
+
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+def _read_hop(resp, current: str, hop: int):
+    """Return final result dict, or the next URL string for a redirect hop."""
+    if resp.status_code in _REDIRECT_CODES:
+        location = resp.headers.get("location")
+        if not location:
+            return {
+                "final_url": current,
+                "status_code": resp.status_code,
+                "headers": dict(resp.headers),
+                "content": b"",
+            }
+        if hop >= MAX_REDIRECTS:
+            raise SSRFError("Too many redirects")
+        return urljoin(current, location)
+    body = bytearray()
+    for chunk in resp.iter_bytes():
+        body.extend(chunk)
+        if len(body) > MAX_BODY_BYTES:
+            raise ValueError("Response exceeds 2MB size cap")
+    return {
+        "final_url": current,
+        "status_code": resp.status_code,
+        "headers": dict(resp.headers),
+        "content": bytes(body),
+    }
 
 
 def fetch_validated(url: str, resolver=None, transport=None, timeout=TIMEOUT_SECONDS,
@@ -164,42 +238,65 @@ def fetch_validated(url: str, resolver=None, transport=None, timeout=TIMEOUT_SEC
     Returns dict: final_url, status_code, headers, content (bytes, <=2MB).
     Raises SSRFError on blocked URL/redirect hop, ValueError on too-large,
     httpx errors propagate for caller to record as failed source.
-    `proxy` (TRACE_PROXY_URL) routes the egress connection through the proxy
-    so the operator IP is hidden from the target; DNS validation above still
-    happens locally (the proxy resolves the validated hostname remotely).
+
+    DNS-rebinding protection (direct mode): each hop is resolved and validated
+    once, then the outgoing request connects to the *validated IP literal*
+    while sending the original hostname in the Host header and in the TLS
+    `sni_hostname` extension (httpx/httpcore pass it to ssl as
+    server_hostname, so SNI and certificate hostname verification both use the
+    original hostname). The TCP/TLS connection therefore cannot be rebound to
+    a different address by a second DNS lookup. `final_url` stays the original
+    hostname URL. A fresh client is used per hop so pooled connections cannot
+    be reused across hostnames/SNI values.
+
+    `transport` (tests, e.g. httpx.MockTransport): the request URL is still
+    rewritten to the validated IP with Host/SNI set, and the transport is
+    passed through; the outbound rate limiter is skipped for injected
+    transports so unit tests stay fast.
+
+    `proxy` (TRACE_PROXY_URL): the connection is tunnelled through the
+    concealment proxy and cannot be pinned to a local IP because a generic
+    HTTP CONNECT/SOCKS proxy resolves the target hostname remotely itself.
+    DNS validation still happens locally (all A/AAAA must be public) before
+    each hop is handed to the proxy; the proxy must therefore be operator-
+    trusted to connect to the validated hostname. The outbound limiter is
+    still applied before each hop.
     """
-    current = url
-    client_kwargs = dict(timeout=timeout, follow_redirects=False)
-    if transport is not None:
-        client_kwargs["transport"] = transport
-    if proxy:
-        client_kwargs["proxy"] = proxy
-    with httpx.Client(**client_kwargs) as client:
+    proxy_tunnel = bool(proxy) and transport is None
+    proxy_client = None
+    if proxy_tunnel:
+        proxy_client = httpx.Client(timeout=timeout, follow_redirects=False,
+                                    proxy=proxy)
+    try:
+        current = url
         for hop in range(MAX_REDIRECTS + 1):
-            validate_url(current, resolver=resolver)
-            with client.stream("GET", current) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("location")
-                    if not location:
-                        return {
-                            "final_url": current,
-                            "status_code": resp.status_code,
-                            "headers": dict(resp.headers),
-                            "content": b"",
-                        }
-                    if hop >= MAX_REDIRECTS:
-                        raise SSRFError("Too many redirects")
-                    current = urljoin(current, location)
-                    continue
-                body = bytearray()
-                for chunk in resp.iter_bytes():
-                    body.extend(chunk)
-                    if len(body) > MAX_BODY_BYTES:
-                        raise ValueError("Response exceeds 2MB size cap")
-                return {
-                    "final_url": current,
-                    "status_code": resp.status_code,
-                    "headers": dict(resp.headers),
-                    "content": bytes(body),
-                }
-    raise SSRFError("Too many redirects")  # pragma: no cover
+            parsed, ips = _parse_validated_url(current, resolver=resolver)
+            hostname = parsed.hostname or ""
+            # Politeness limiter: before the actual request of every hop.
+            # Skipped only for injected (test) transports.
+            if transport is None:
+                outbound.wait_for_host(hostname)
+            if proxy_tunnel:
+                with proxy_client.stream("GET", current) as resp:
+                    outcome = _read_hop(resp, current, hop)
+            else:
+                pinned_url = _pinned_url(parsed, ips[0])
+                headers = {"Host": _host_header(parsed)}
+                # httpcore uses extensions["sni_hostname"] as ssl
+                # server_hostname: sets SNI and verifies the certificate
+                # against the original hostname, not the pinned IP.
+                extensions = {"sni_hostname": hostname}
+                client_kwargs = {"timeout": timeout, "follow_redirects": False}
+                if transport is not None:
+                    client_kwargs["transport"] = transport
+                with httpx.Client(**client_kwargs) as client:
+                    with client.stream("GET", pinned_url, headers=headers,
+                                       extensions=extensions) as resp:
+                        outcome = _read_hop(resp, current, hop)
+            if isinstance(outcome, dict):
+                return outcome
+            current = outcome
+        raise SSRFError("Too many redirects")  # pragma: no cover
+    finally:
+        if proxy_client is not None:
+            proxy_client.close()

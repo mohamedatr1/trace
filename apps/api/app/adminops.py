@@ -398,7 +398,7 @@ def run_backup() -> dict:
     stamp = datetime_now_stamp()
     url = get_settings().database_url
     if url.startswith("sqlite"):
-        target = backups_dir / f"trace-{stamp}.db"
+        target = _unique_backup_path(backups_dir, stamp, ".db")
         from .db import engine
 
         escaped = str(target).replace("'", "''")
@@ -410,7 +410,7 @@ def run_backup() -> dict:
         if not pg_dump:
             raise HTTPException(status_code=503,
                                 detail="pg_dump not found on this host; cannot back up Postgres automatically")
-        target = backups_dir / f"trace-{stamp}.dump"
+        target = _unique_backup_path(backups_dir, stamp, ".dump")
         proc = subprocess.run([pg_dump, "--dbname", url, "-Fc", "-f", str(target)],
                               capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
@@ -425,6 +425,21 @@ def run_backup() -> dict:
         except OSError:
             pass
     return {"kind": kind, "path": str(target), "bytes": target.stat().st_size}
+
+
+def _unique_backup_path(backups_dir, stamp: str, suffix: str):
+    """Return a backup path that does not exist yet.
+
+    Two backups can start within the same second (dashboard button, deployment
+    drill), and SQLite VACUUM INTO refuses an existing target, so collisions
+    get a numeric suffix instead of overwriting or failing.
+    """
+    target = backups_dir / f"trace-{stamp}{suffix}"
+    counter = 1
+    while target.exists():
+        target = backups_dir / f"trace-{stamp}-{counter}{suffix}"
+        counter += 1
+    return target
 
 
 def datetime_now_stamp() -> str:
